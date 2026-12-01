@@ -7,13 +7,15 @@ import requests
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 log = logging.getLogger(__name__)
 
-SYMBOL, TIMEFRAME, BB_PERIOD, BB_DEV, RSI_PERIOD = "XAUUSD", mt5.TIMEFRAME_M5, 20, 2.0, 14
+SYMBOL, TF, BB_PERIOD, BB_DEV, RSI_PERIOD = "XAUUSD", "H1", 20, 2.0, 14
+TIMEFRAME, TF_MIN = {"M5": (mt5.TIMEFRAME_M5, 5), "M15": (mt5.TIMEFRAME_M15, 15), "M30": (mt5.TIMEFRAME_M30, 30),
+                     "H1": (mt5.TIMEFRAME_H1, 60), "H4": (mt5.TIMEFRAME_H4, 240)}[TF]
 WALK_LOOKBACK, WALK_MIN, WALK_ZONE = 10, 4, 0.10
 SL_BUFFER, MAX_LOT = 0.50, 1.00
 ACCOUNT_BALANCE, USE_MT5_BALANCE, RISK_PCT = 5000.0, False, 1.0
 FIXED_LOT, MAX_RISK_USD = 0.10, 150.0
 MIN_PROFIT_USD, DAILY_LOSS_PCT, ONLY_TAKE = 50.0, 4.0, True
-NEAR_ALERTS, NEAR_ZONE, ALERT_EVERY_MIN = True, 0.10, 5
+NEAR_ALERTS, NEAR_ZONE, ALERT_EVERY_MIN = True, 0.10, TF_MIN
 AUTO_TRADE, MAGIC, DEVIATION = False, 60030, 20
 NTFY_TOPIC, WINDOWS_TOAST = "tradingbot_5k_ivaylo", True
 MT5_PUSH, NTFY_ENABLED = False, True
@@ -33,7 +35,7 @@ state = {"candle": None, "wait_log": 0, "walk": None, "alerts": {}}
 cal_cache, news_cache = {"t": 0, "ev": None}, {"t": 0, "text": None}
 
 AI_SYSTEM = (
-    "You are a disciplined, rule-based trading reviewer for Bollinger Bands (20, 2) signals on XAUUSD M5. "
+    "You are a disciplined, rule-based trading reviewer for Bollinger Bands (20, 2) signals on XAUUSD " + TF + ". "
     "REVERSION: price touched an outer band and closed back inside; target is the middle band; works in calm "
     "ranging markets, fails in strong trends. TREND: price is walking a band and pulled back to the middle band; "
     "target is the outer band in the trend direction; works in strong trends, fails when the trend is exhausted. "
@@ -311,7 +313,7 @@ def ai_review(df, plan, checks, facts, news):
            f"risk ${plan['risk']:.2f}, reward ${plan['reward']:.2f}, R:R {plan['rr']:.2f}.\n"
            f"Rules: {json.dumps({k: bool(v) for k, v in checks.items()}, ensure_ascii=False)}\n"
            f"Facts: {json.dumps(facts, ensure_ascii=False)}\nNews: {news or 'not available'}\n\n"
-           f"Last {AI_CANDLES} completed M5 candles:\n{h.round(2).to_csv(index=False)}")
+           f"Last {AI_CANDLES} completed {TF} candles:\n{h.round(2).to_csv(index=False)}")
     data, text = call_ai(AI_SYSTEM, msg)
     if not data:
         return {"error": text}
@@ -339,7 +341,7 @@ def place_trade(p):
 def message(p, checks, score, verdict, ai, f, news):
     walk = {"DOWN": "пълзене по долната лента (низходящ тренд)",
             "UP": "пълзене по горната лента (възходящ тренд)"}.get(f['band_walk'], "няма тренд по лентата")
-    L = [f"{SIDE_BG[p['side']]} {SYMBOL} - {TYPE_BG[p['type']]} сигнал  (свещта затвори {p['time'] + timedelta(minutes=5):%H:%M}, изпратено {datetime.now():%H:%M:%S})", f"Пазар: {walk}",
+    L = [f"{SIDE_BG[p['side']]} {SYMBOL} - {TYPE_BG[p['type']]} сигнал  (свещта затвори {p['time'] + timedelta(minutes=TF_MIN):%H:%M}, изпратено {datetime.now():%H:%M:%S})", f"Пазар: {walk}",
          f"Вход ~ {p['entry']:.2f}", f"Стоп (SL) {p['sl']:.2f}  |  Цел (TP) {p['tp']:.2f} ({p['tp_name']})",
          f"Лот {p['lot']}  |  Риск ${p['risk']:.0f}  |  Печалба ${p['reward']:.0f}  |  R:R {p['rr']:.2f}",
          (f"Фиксиран лот {FIXED_LOT} | Мин. печалба ${MIN_PROFIT_USD:.0f} | Макс. риск ${MAX_RISK_USD:.0f}" if FIXED_LOT else
@@ -382,7 +384,7 @@ def push_text(p, score, verdict, final, ai):
 
 
 AI_ALERT_SYSTEM = (
-    "You are a disciplined, rule-based trading analyst for Bollinger Bands (20, 2) on XAUUSD M5. Price is near an "
+    "You are a disciplined, rule-based trading analyst for Bollinger Bands (20, 2) on XAUUSD " + TF + ". Price is near an "
     "outer band RIGHT NOW and the current candle is NOT closed yet. Decide what the trader should do now: BUY, SELL "
     "or WAIT. Consider both a reversion back to the middle band and a continuation along the band (band walk). "
     "Never predict with certainty, never use emotional language. Judge only from the candles, numbers and news given. "
@@ -451,7 +453,7 @@ def check_near_alert(df):
                f"Classic plan: {json.dumps({k: (round(v, 2) if isinstance(v, float) else str(v)) for k, v in (plan or {}).items()}, ensure_ascii=False)}\n"
                f"Rules: {json.dumps({k: bool(v) for k, v in checks.items()}, ensure_ascii=False)}\n"
                f"Facts: {json.dumps(facts, ensure_ascii=False, default=str)}\nNews: {news_summary() or 'not available'}\n\n"
-               f"Last {AI_CANDLES} M5 candles:\n{h.round(2).to_csv(index=False)}")
+               f"Last {AI_CANDLES} {TF} candles:\n{h.round(2).to_csv(index=False)}")
         ai = ai_json(AI_ALERT_SYSTEM, msg)
     if ai and "error" not in ai:
         act = ai.get("action", "WAIT")
@@ -517,9 +519,9 @@ def run():
         log.error(f"MT5 init failed: {mt5.last_error()}. Retrying in 10s...")
         time.sleep(10)
     mt5.symbol_select(SYMBOL, True)
-    log.info(f"🚀 BB signal bot | {SYMBOL} M5 | AUTO_TRADE={AUTO_TRADE} | AI={AI_PROVIDER if AI_ENABLED and API_KEY else 'off'} | ONLY_TAKE={ONLY_TAKE} | lot {FIXED_LOT or f"{RISK_PCT:g}% risk"} | min profit ${MIN_PROFIT_USD:.0f} | max risk ${MAX_RISK_USD:.0f}")
-    notify("🚀 Ботът е включен", f"Следя {SYMBOL} на M5: обратни сигнали и сигнали по тренда. Сделките ги отваряш ти.",
-           push=f"🚀 Ботът е включен. Следя {SYMBOL} M5.")
+    log.info(f"🚀 BB signal bot | {SYMBOL} {TF} | AUTO_TRADE={AUTO_TRADE} | AI={AI_PROVIDER if AI_ENABLED and API_KEY else 'off'} | ONLY_TAKE={ONLY_TAKE} | lot {FIXED_LOT or f"{RISK_PCT:g}% risk"} | min profit ${MIN_PROFIT_USD:.0f} | max risk ${MAX_RISK_USD:.0f}")
+    notify("🚀 Ботът е включен", f"Следя {SYMBOL} на {TF}: обратни сигнали и сигнали по тренда. Сделките ги отваряш ти.",
+           push=f"🚀 Ботът е включен. Следя {SYMBOL} {TF}.")
     try:
         while True:
             try:
