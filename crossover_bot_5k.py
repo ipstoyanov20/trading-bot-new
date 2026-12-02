@@ -15,7 +15,8 @@ SL_BUFFER, MAX_LOT = 0.50, 1.00
 ACCOUNT_BALANCE, USE_MT5_BALANCE, RISK_PCT = 5000.0, False, 1.0
 FIXED_LOT, MAX_RISK_USD = 0.10, 150.0
 MIN_PROFIT_USD, DAILY_LOSS_PCT, ONLY_TAKE = 50.0, 4.0, True
-NEAR_ALERTS, NEAR_ZONE, ALERT_EVERY_MIN = True, 0.10, TF_MIN
+NEAR_ALERTS, NEAR_ZONE, ALERT_EVERY_MIN = False, 0.10, TF_MIN
+PULLBACK_FRAC, EXPIRY_CANDLES = 0.30, 2
 AUTO_TRADE, MAGIC, DEVIATION = False, 60030, 20
 NTFY_TOPIC, WINDOWS_TOAST = "tradingbot_5k_ivaylo", True
 MT5_PUSH, NTFY_ENABLED = False, True
@@ -36,6 +37,10 @@ cal_cache, news_cache = {"t": 0, "ev": None}, {"t": 0, "text": None}
 
 AI_SYSTEM = (
     "You are a disciplined, rule-based trading reviewer for Bollinger Bands (20, 2) signals on XAUUSD " + TF + ". "
+    "Every signal is placed as a STOP LIMIT order: BUY STOP LIMIT triggers only if price breaks ABOVE the signal "
+    "candle's high (stop price) and then fills on a pullback at the limit price; SELL STOP LIMIT triggers only if "
+    "price breaks BELOW the signal candle's low and fills on a pullback up to the limit price. Judge whether that "
+    "breakout-then-pullback entry makes sense here. "
     "REVERSION: price touched an outer band and closed back inside; target is the middle band; works in calm "
     "ranging markets, fails in strong trends. TREND: price is walking a band and pulled back to the middle band; "
     "target is the outer band in the trend direction; works in strong trends, fails when the trend is exhausted. "
@@ -145,14 +150,21 @@ def build_plan(df, side, kind, strict=True):
         tp, tp_name = c['middle'], "средна линия"
     else:
         tp, tp_name = (c['lower'], "долна лента") if side == 'SELL' else (c['upper'], "горна лента")
+    pull = PULLBACK_FRAC * (c['high'] - c['low'])
     if side == 'BUY':
-        entry, sl = tick.ask, c['low'] - SL_BUFFER
+        stop, sl = c['high'], c['low'] - SL_BUFFER
+        entry = stop - pull
+        if stop <= tick.ask:
+            return None, f"price {tick.ask:.2f} is already above the stop price {stop:.2f}"
         sl_d, tp_d = entry - sl, tp - entry
     else:
-        entry, sl = tick.bid, c['high'] + SL_BUFFER
+        stop, sl = c['low'], c['high'] + SL_BUFFER
+        entry = stop + pull
+        if stop >= tick.bid:
+            return None, f"price {tick.bid:.2f} is already below the stop price {stop:.2f}"
         sl_d, tp_d = sl - entry, entry - tp
     if sl_d <= 0 or tp_d <= 0:
-        return None, "price already past the stop or the target"
+        return None, "target is not beyond the limit price"
     problems = []
     if tp_d <= sl_d:
         problems.append(f"рискът не е по-малък от печалбата (R:R {tp_d / sl_d:.2f})")
@@ -173,8 +185,10 @@ def build_plan(df, side, kind, strict=True):
         problems.append(f"печалба ${reward:.0f} не е над ${MIN_PROFIT_USD:.0f}")
     if strict and problems:
         return None, "; ".join(problems)
-    return dict(side=side, type=kind, entry=entry, sl=sl, tp=tp, tp_name=tp_name, lot=lot, rr=tp_d / sl_d,
-                risk=risk, reward=reward, time=c['time'], balance=balance, budget=budget, problems=problems), None
+    expiry = c['time'] + timedelta(minutes=TF_MIN * (1 + EXPIRY_CANDLES))
+    return dict(side=side, type=kind, entry=entry, stop=stop, sl=sl, tp=tp, tp_name=tp_name, lot=lot, rr=tp_d / sl_d,
+                risk=risk, reward=reward, time=c['time'], expiry=expiry, balance=balance, budget=budget,
+                problems=problems), None
 
 
 def usd_events():
@@ -308,8 +322,9 @@ def ai_review(df, plan, checks, facts, news):
         return None
     h = df.iloc[-(AI_CANDLES + 2):-1][['time', 'open', 'high', 'low', 'close', 'upper', 'middle', 'lower', 'rsi']].copy()
     h['time'] = h['time'].dt.strftime('%m-%d %H:%M')
-    msg = (f"Signal: {plan['side']} {plan['type']} on the candle closed at {plan['time']}.\n"
-           f"Plan: entry {plan['entry']:.2f}, stop {plan['sl']:.2f}, target {plan['tp']:.2f}, lot {plan['lot']}, "
+    msg = (f"Signal: {plan['side']} STOP LIMIT, {plan['type']}, on the candle that opened at {plan['time']}.\n"
+           f"Order: stop (trigger) price {plan['stop']:.2f}, limit (entry) price {plan['entry']:.2f}, "
+           f"stop loss {plan['sl']:.2f}, target {plan['tp']:.2f}, lot {plan['lot']}, expires {plan['expiry']}, "
            f"risk ${plan['risk']:.2f}, reward ${plan['reward']:.2f}, R:R {plan['rr']:.2f}.\n"
            f"Rules: {json.dumps({k: bool(v) for k, v in checks.items()}, ensure_ascii=False)}\n"
            f"Facts: {json.dumps(facts, ensure_ascii=False)}\nNews: {news or 'not available'}\n\n"
@@ -325,8 +340,9 @@ def ai_review(df, plan, checks, facts, news):
 
 
 def place_trade(p):
-    req = {"action": mt5.TRADE_ACTION_DEAL, "symbol": SYMBOL, "volume": float(p['lot']), "price": p['entry'],
-           "type": mt5.ORDER_TYPE_BUY if p['side'] == 'BUY' else mt5.ORDER_TYPE_SELL,
+    req = {"action": mt5.TRADE_ACTION_PENDING, "symbol": SYMBOL, "volume": float(p['lot']),
+           "type": mt5.ORDER_TYPE_BUY_STOP_LIMIT if p['side'] == 'BUY' else mt5.ORDER_TYPE_SELL_STOP_LIMIT,
+           "price": round(p['stop'], 2), "stoplimit": round(p['entry'], 2),
            "sl": round(p['sl'], 2), "tp": round(p['tp'], 2), "magic": MAGIC, "deviation": DEVIATION,
            "comment": f"BB_{p['type'][:3]}_{p['side']}", "type_time": mt5.ORDER_TIME_GTC}
     for f in (mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_RETURN):
@@ -341,8 +357,14 @@ def place_trade(p):
 def message(p, checks, score, verdict, ai, f, news):
     walk = {"DOWN": "пълзене по долната лента (низходящ тренд)",
             "UP": "пълзене по горната лента (възходящ тренд)"}.get(f['band_walk'], "няма тренд по лентата")
-    L = [f"{SIDE_BG[p['side']]} {SYMBOL} - {TYPE_BG[p['type']]} сигнал  (свещта затвори {p['time'] + timedelta(minutes=TF_MIN):%H:%M}, изпратено {datetime.now():%H:%M:%S})", f"Пазар: {walk}",
-         f"Вход ~ {p['entry']:.2f}", f"Стоп (SL) {p['sl']:.2f}  |  Цел (TP) {p['tp']:.2f} ({p['tp_name']})",
+    up = p['side'] == 'BUY'
+    L = [f"{p['side']} STOP LIMIT {SYMBOL} - {TYPE_BG[p['type']]} сигнал",
+         f"(свещта затвори {p['time'] + timedelta(minutes=TF_MIN):%H:%M}, изпратено {datetime.now():%H:%M:%S})",
+         f"Пазар: {walk}", "",
+         f"Stop цена: {p['stop']:.2f}  (задейства се при пробив {'нагоре' if up else 'надолу'})",
+         f"Limit цена (вход): {p['entry']:.2f}  (влизаш при връщане {'надолу' if up else 'нагоре'})",
+         f"SL {p['sl']:.2f}  |  TP {p['tp']:.2f} ({p['tp_name']})",
+         f"Изтича: {p['expiry']:%H:%M} (време на графиката) - после изтрий поръчката",
          f"Лот {p['lot']}  |  Риск ${p['risk']:.0f}  |  Печалба ${p['reward']:.0f}  |  R:R {p['rr']:.2f}",
          (f"Фиксиран лот {FIXED_LOT} | Мин. печалба ${MIN_PROFIT_USD:.0f} | Макс. риск ${MAX_RISK_USD:.0f}" if FIXED_LOT else
           f"Баланс ${p['balance']:,.0f} -> риск {RISK_PCT:g}% = до ${p['budget']:.0f} на сделка"),
@@ -372,8 +394,8 @@ def message(p, checks, score, verdict, ai, f, news):
 
 def push_text(p, score, verdict, final, ai):
     cut = lambda t: t if len(t) <= 255 else t[:252] + "..."
-    sig = (f"{'🟢' if p['side'] == 'BUY' else '🔴'} {p['side']} {SYMBOL} ({TYPE_BG[p['type']]}) - {VERDICT_BG.get(final, final)}\n"
-           f"Вход {p['entry']:.2f}\nSL {p['sl']:.2f}\nTP {p['tp']:.2f}\n"
+    sig = (f"{'🟢' if p['side'] == 'BUY' else '🔴'} {p['side']} STOP LIMIT {SYMBOL} ({TYPE_BG[p['type']]}) - {VERDICT_BG.get(final, final)}\n"
+           f"Stop {p['stop']:.2f}\nLimit {p['entry']:.2f}\nSL {p['sl']:.2f}\nTP {p['tp']:.2f}\n"
            f"Лот {p['lot']} | Риск ${p['risk']:.0f} | R:R {p['rr']:.2f} | Правила {score}/5")
     if ai and "error" not in ai:
         adv = f"🤖 AI: {VERDICT_BG.get(ai.get('decision'), ai.get('decision'))} ({ai.get('confidence')}/5)\n{ai.get('summary_bg', '')}"
@@ -506,9 +528,9 @@ def iteration():
     if ONLY_TAKE and final != "TAKE":
         why = ai.get('summary_bg', '') if ai_ok else ("AI unavailable" if ai else "AI is off")
         return log.info(f"⛔ {side} {kind}: rules TAKE, AI {final} -> not sent. {why}")
-    notify(f"{'🟢' if side == 'BUY' else '🔴'} Сигнал {side} ({TYPE_BG[kind]}) - {VERDICT_BG.get(final, final)}",
+    notify(f"{'🟢' if side == 'BUY' else '🔴'} {side} STOP LIMIT ({TYPE_BG[kind]}) - {VERDICT_BG.get(final, final)}",
            message(plan, checks, score, verdict, ai, facts, news),
-           copy=[("Вход", f"{plan['entry']:.2f}"), ("SL", f"{plan['sl']:.2f}"), ("TP", f"{plan['tp']:.2f}")],
+           copy=[("Stop", f"{plan['stop']:.2f}"), ("Limit", f"{plan['entry']:.2f}"), ("SL", f"{plan['sl']:.2f}")],
            push=push_text(plan, score, verdict, final, ai))
     if AUTO_TRADE and final == "TAKE":
         place_trade(plan)
