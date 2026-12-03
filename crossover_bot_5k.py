@@ -7,11 +7,13 @@ import requests
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 log = logging.getLogger(__name__)
 
-SYMBOL, TF, BB_PERIOD, BB_DEV, RSI_PERIOD = "XAUUSD", "M5", 20, 2.0, 14
+SYMBOL, TF, BB_PERIOD, BB_DEV, RSI_PERIOD = "EURGBP", "M5", 20, 2.0, 14
+NEWS_CURRENCIES, MARKET_NEWS = ["EUR", "GBP"], "the ECB, the Bank of England, Eurozone and UK inflation, jobs and GDP data, EUR and GBP"
 TIMEFRAME, TF_MIN = {"M5": (mt5.TIMEFRAME_M5, 5), "M15": (mt5.TIMEFRAME_M15, 15), "M30": (mt5.TIMEFRAME_M30, 30),
                      "H1": (mt5.TIMEFRAME_H1, 60), "H4": (mt5.TIMEFRAME_H4, 240)}[TF]
 WALK_LOOKBACK, WALK_MIN, WALK_ZONE = 10, 4, 0.10
-LOT, ENTRY_OFFSET, SL_BUFFER, TREND_RR = 0.10, 0.20, 0.50, 2.0
+FIXED_LOT, RISK_USD, MAX_LOT, TREND_RR = None, 50.0, 3.0, 2.0
+ENTRY_OFFSET_PIPS, SL_BUFFER_PIPS, MIN_SL_PIPS = 1.0, 2.0, 4.0
 MIN_PROFIT_USD, MAX_RISK_USD, DAILY_LIMIT_USD = 50.0, 150.0, 200.0
 ALERT_EVERY_MIN, EXPIRY_CANDLES = TF_MIN, 2
 NTFY_TOPIC, WINDOWS_TOAST = "tradingbot_5k_ivaylo", True
@@ -27,14 +29,14 @@ state = {"alerts": {}, "wait_log": 0}
 cal_cache, news_cache = {"t": 0, "ev": None}, {"t": 0, "text": None}
 
 AI_SYSTEM = (
-    "You are a disciplined, rule-based trading analyst for Bollinger Bands (20, 2) on XAUUSD " + TF + ". Price has "
+    "You are a disciplined, rule-based trading analyst for Bollinger Bands (20, 2) on " + SYMBOL + " " + TF + ". Price has "
     "just TOUCHED an outer band and the current candle is NOT closed. The trader only uses STOP orders: SELL STOP "
     "below the price (enters if price turns down and breaks lower) or BUY STOP above the price (enters if price keeps "
     "going up and breaks higher). At the upper band: SELL STOP = reversion to the middle band, BUY STOP = continuation "
     "(band walk). At the lower band: BUY STOP = reversion, SELL STOP = continuation. Decide BUY_STOP, SELL_STOP or WAIT. "
     "Never predict with certainty, never use emotional language. Judge only from the candles, numbers and news given: "
     "trend and band walk, band squeeze or expansion, RSI, wicks, nearby support/resistance, risk:reward, news. Say WAIT "
-    "when nothing is clear or a major USD event is close. Account: $5,000, $200 daily loss limit, lot 0.10 ($10 per $1). "
+    "when nothing is clear or a major EUR or GBP event is close. Account: $5,000, $200 daily loss limit, about $50 risk per trade. "
     'Reply with JSON only: {"action": "BUY_STOP" or "SELL_STOP" or "WAIT", "confidence": 1-5, "entry": number or null, '
     '"sl": number or null, "tp": number or null, "summary_bg": "2-3 sentences in Bulgarian: what to do and why", '
     '"invalidation": "in Bulgarian: when to cancel the order"}')
@@ -92,8 +94,18 @@ def band_walk(df):
     return None, max(below, above), slope
 
 
+def sym():
+    i = mt5.symbol_info(SYMBOL)
+    return i, (i.point * 10 if i.digits in (3, 5) else i.point), i.digits
+
+
+def money(dist, lot, i):
+    return dist / (i.trade_tick_size or i.point) * (i.trade_tick_value or 1.0) * lot
+
+
 def build_plan(df, band, tick):
     c = df.iloc[-1]
+    i, pip, d = sym()
     walk, n, slope = band_walk(df)
     if band == "UPPER":
         kind = "TREND" if walk == "UP" else "REVERSION"
@@ -101,18 +113,23 @@ def build_plan(df, band, tick):
     else:
         kind = "TREND" if walk == "DOWN" else "REVERSION"
         order = "SELL_STOP" if kind == "TREND" else "BUY_STOP"
+    off, buf, min_sl = ENTRY_OFFSET_PIPS * pip, SL_BUFFER_PIPS * pip, MIN_SL_PIPS * pip
     if order == "SELL_STOP":
-        entry, sl = min(c['low'], tick.bid) - ENTRY_OFFSET, max(c['high'], tick.bid) + SL_BUFFER
+        entry = min(c['low'], tick.bid) - off
+        sl = max(max(c['high'], tick.ask) + buf, entry + min_sl)
         risk_d = sl - entry
         tp = c['middle'] if kind == "REVERSION" else entry - TREND_RR * risk_d
         tp_d = entry - tp
     else:
-        entry, sl = max(c['high'], tick.ask) + ENTRY_OFFSET, min(c['low'], tick.ask) - SL_BUFFER
+        entry = max(c['high'], tick.ask) + off
+        sl = min(min(c['low'], tick.bid) - buf, entry - min_sl)
         risk_d = entry - sl
         tp = c['middle'] if kind == "REVERSION" else entry + TREND_RR * risk_d
         tp_d = tp - entry
-    contract = (mt5.symbol_info(SYMBOL).trade_contract_size or 100.0)
-    risk, reward = risk_d * contract * LOT, tp_d * contract * LOT
+    step, vmin = i.volume_step or 0.01, i.volume_min or 0.01
+    lot = FIXED_LOT or max(min(int(RISK_USD / money(risk_d, 1, i) / step + 1e-9) * step, MAX_LOT), vmin)
+    lot = round(lot, 2)
+    risk, reward = money(risk_d, lot, i), money(tp_d, lot, i)
     problems = []
     if tp_d <= 0:
         problems.append("целта не е в посоката на сделката")
@@ -122,8 +139,9 @@ def build_plan(df, band, tick):
         problems.append(f"риск ${risk:.0f} е над ${MAX_RISK_USD:.0f}")
     if reward <= MIN_PROFIT_USD:
         problems.append(f"печалба ${reward:.0f} не е над ${MIN_PROFIT_USD:.0f}")
-    return dict(order=order, kind=kind, walk=walk, walk_n=n, slope=slope, entry=entry, sl=sl, tp=tp, risk=risk,
-                reward=reward, rr=tp_d / risk_d if risk_d > 0 else 0, problems=problems, time=c['time'],
+    return dict(order=order, kind=kind, walk=walk, walk_n=n, slope=slope, entry=entry, sl=sl, tp=tp, risk=risk, lot=lot,
+                reward=reward, rr=tp_d / risk_d if risk_d > 0 else 0, problems=problems, time=c['time'], d=d,
+                sl_pips=risk_d / pip, tp_pips=tp_d / pip,
                 expiry=c['time'] + timedelta(minutes=TF_MIN * (1 + EXPIRY_CANDLES)))
 
 
@@ -136,13 +154,13 @@ def checklist(df, p):
     if p['kind'] == "REVERSION":
         p5 = df.iloc[-6:-1]
         out = int((p5['close'] > p5['upper']).sum() if sell else (p5['close'] < p5['lower']).sum())
-        checks = {"Печалба над $50, рискът по-малък от печалбата и до $150": rr_ok,
+        checks = {"Рискът е по-малък от печалбата, печалба над $50, риск до $150": rr_ok,
                   "Няма пълзене по лентата (макс. 1 от последните 5 свещи извън нея)": out <= 1,
                   "Лентите не се разширяват рязко (ширина <= 1.5x средната)": c['width'] <= 1.5 * avg_w,
                   f"RSI потвърждава обръщане ({c['rsi']:.0f})": bool(c['rsi'] >= 65 if sell else c['rsi'] <= 35),
                   "Има сянка срещу движението": (up_wick if sell else lo_wick) >= 0.5 * body}
     else:
-        checks = {"Печалба над $50, рискът по-малък от печалбата и до $150": rr_ok,
+        checks = {"Рискът е по-малък от печалбата, печалба над $50, риск до $150": rr_ok,
                   f"Силен тренд ({p['walk_n']} от последните {WALK_LOOKBACK} свещи са до лентата)": p['walk_n'] >= WALK_MIN,
                   "Средната линия върви по посоката на сделката": bool(p['slope'] < 0 if sell else p['slope'] > 0),
                   "Лентите се разширяват (импулс)": c['width'] >= avg_w,
@@ -168,7 +186,7 @@ def usd_events():
         r.raise_for_status()
         ev = [{"title": e.get("title", ""), "time": datetime.fromisoformat(e["date"]).astimezone(timezone.utc),
                "forecast": e.get("forecast", ""), "previous": e.get("previous", "")}
-              for e in r.json() if e.get("country") == "USD" and e.get("impact") == "High" and e.get("date")]
+              for e in r.json() if e.get("country") in NEWS_CURRENCIES and e.get("impact") == "High" and e.get("date")]
         cal_cache.update(t=time.time(), ev=ev)
     except Exception as e:
         log.error(f"Calendar failed: {e}")
@@ -234,10 +252,10 @@ def news_summary():
     if time.time() - news_cache["t"] < NEWS_REFRESH_MIN * 60:
         return news_cache["text"]
     news_cache["t"] = time.time()
-    prompt = ("Search for the most important news of the last 24 hours that moves gold (XAUUSD): the Federal Reserve, "
-              "US inflation and jobs data, the US dollar, US Treasury yields and major geopolitical events. Reply in "
-              "Bulgarian with at most 5 short bullet points, facts only, and end with one line: 'Общ фон за златото: "
-              "подкрепящ / натискащ / неутрален' with a one-sentence reason. No price predictions.")
+    prompt = (f"Search for the most important news of the last 24 hours that moves {SYMBOL}: {MARKET_NEWS}, and major "
+              "political events in the UK and the Eurozone. Reply in Bulgarian with at most 5 short bullet points, facts "
+              f"only, and end with one line: 'Общ фон за {SYMBOL}: нагоре / надолу / неутрален' with a one-sentence reason. "
+              "No price predictions.")
     data, text = call_ai(None, prompt, search=True)
     if data and text:
         news_cache["text"] = text
@@ -250,12 +268,13 @@ def ai_review(df, p, checks, facts, news, band, price):
         return None
     h = df.iloc[-AI_CANDLES:][['time', 'open', 'high', 'low', 'close', 'upper', 'middle', 'lower', 'rsi']].copy()
     h['time'] = h['time'].dt.strftime('%m-%d %H:%M')
-    msg = (f"Price {price:.2f} touched the {band} band. The last row is the forming candle.\n"
-           f"Bot plan: {p['order']} ({p['kind']}), entry {p['entry']:.2f}, stop loss {p['sl']:.2f}, target {p['tp']:.2f}, "
-           f"risk ${p['risk']:.0f}, reward ${p['reward']:.0f}, R:R {p['rr']:.2f}, band walk {p['walk']}, problems {p['problems']}.\n"
+    d = p['d']
+    msg = (f"Price {price:.{d}f} touched the {band} band. The last row is the forming candle.\n"
+           f"Bot plan: {p['order']} ({p['kind']}), entry {p['entry']:.{d}f}, stop loss {p['sl']:.{d}f}, target {p['tp']:.{d}f}, "
+           f"lot {p['lot']}, risk ${p['risk']:.0f}, reward ${p['reward']:.0f}, R:R {p['rr']:.2f}, band walk {p['walk']}, problems {p['problems']}.\n"
            f"Rules: {json.dumps({k: bool(v) for k, v in checks.items()}, ensure_ascii=False)}\n"
            f"Facts: {json.dumps(facts, ensure_ascii=False)}\nNews: {news or 'not available'}\n\n"
-           f"Last {AI_CANDLES} {TF} candles:\n{h.round(2).to_csv(index=False)}")
+           f"Last {AI_CANDLES} {TF} candles:\n{h.round(d + 1).to_csv(index=False)}")
     data, text = call_ai(AI_SYSTEM, msg)
     if not data:
         return {"error": text}
@@ -270,11 +289,13 @@ def message(p, checks, score, verdict, ai, f, news, band_bg, price, c):
     walk = {"DOWN": "пълзене по долната лента (низходящ тренд)",
             "UP": "пълзене по горната лента (възходящ тренд)"}.get(p['walk'], "няма тренд по лентата")
     kind = "обръщане към средната линия" if p['kind'] == "REVERSION" else "продължение по тренда"
-    L = [f"Цената {price:.2f} докосна {band_bg} лента ({TF})",
-         f"Горна {c['upper']:.2f} | Средна {c['middle']:.2f} | Долна {c['lower']:.2f}", f"Пазар: {walk}", "",
+    d = p['d']
+    L = [f"{SYMBOL}: цената {price:.{d}f} докосна {band_bg} лента ({TF})",
+         f"Горна {c['upper']:.{d}f} | Средна {c['middle']:.{d}f} | Долна {c['lower']:.{d}f}", f"Пазар: {walk}", "",
          f"План на бота: {ORDER_BG[p['order']]} - {kind}",
-         f"Вход (stop цена): {p['entry']:.2f}", f"SL {p['sl']:.2f}  |  TP {p['tp']:.2f}",
-         f"Лот {LOT}  |  Риск ${p['risk']:.0f}  |  Печалба ${p['reward']:.0f}  |  R:R {p['rr']:.2f}",
+         f"Вход (stop цена): {p['entry']:.{d}f}",
+         f"SL {p['sl']:.{d}f} ({p['sl_pips']:.1f} пипа)  |  TP {p['tp']:.{d}f} ({p['tp_pips']:.1f} пипа)",
+         f"Лот {p['lot']}  |  Риск ${p['risk']:.0f}  |  Печалба ${p['reward']:.0f}  |  R:R {p['rr']:.2f}",
          f"Изтича: {p['expiry']:%H:%M} (време на графиката). Изтрий я и ако цената стигне SL преди входа.",
          "", f"Правила {score}/5 -> {'ВЛИЗАЙ' if verdict == 'TAKE' else 'ПРОПУСНИ'}"]
     L += [f"{'✅' if ok else '❌'} {n}" for n, ok in checks.items()]
@@ -282,11 +303,11 @@ def message(p, checks, score, verdict, ai, f, news, band_bg, price, c):
     if not f['calendar_ok']:
         L.append("⚠️ Календарът с новини не се зареди - провери го сам")
     elif f['news_now']:
-        L += [f"❌ Важна новина за долара до {NEWS_WINDOW_MIN} мин -> ПРОПУСНИ"] + [f"    {e}" for e in f['news_now']]
+        L += [f"❌ Важна новина за EUR/GBP до {NEWS_WINDOW_MIN} мин -> ПРОПУСНИ"] + [f"    {e}" for e in f['news_now']]
     else:
-        L.append(f"✅ Няма важна новина за долара до {NEWS_WINDOW_MIN} мин")
+        L.append(f"✅ Няма важна новина за EUR/GBP до {NEWS_WINDOW_MIN} мин")
     if f['news_next_24h']:
-        L += ["", "Новини за долара в следващите 24 ч:"] + [f"  {e}" for e in f['news_next_24h'][:5]]
+        L += ["", "Новини за EUR/GBP в следващите 24 ч:"] + [f"  {e}" for e in f['news_next_24h'][:5]]
     if news:
         L += ["", "📰 Новини:", news]
     if ai and "error" not in ai:
@@ -313,7 +334,7 @@ def check_touch(df):
     else:
         if time.time() - state["wait_log"] >= 60:
             state["wait_log"] = time.time()
-            log.info(f"⏳ Bid {tick.bid:.2f} | Upper {c['upper']:.2f}, Mid {c['middle']:.2f}, Lower {c['lower']:.2f}")
+            log.info(f"⏳ {SYMBOL} Bid {tick.bid} | Upper {c['upper']:.5f}, Mid {c['middle']:.5f}, Lower {c['lower']:.5f}")
         return
     if time.time() - state["alerts"].get(band, 0) < ALERT_EVERY_MIN * 60:
         return
@@ -323,7 +344,8 @@ def check_touch(df):
     news = news_summary()
     ai = ai_review(df, p, checks, facts, news, band, price)
     act = ai.get("action", "WAIT") if ai and "error" not in ai else None
-    copy = [("Вход", f"{p['entry']:.2f}"), ("SL", f"{p['sl']:.2f}"), ("TP", f"{p['tp']:.2f}")]
+    d = p['d']
+    copy = [("Вход", f"{p['entry']:.{d}f}"), ("SL", f"{p['sl']:.{d}f}"), ("TP", f"{p['tp']:.{d}f}")]
     if act in ("BUY_STOP", "SELL_STOP") and ai.get("entry") and ai.get("sl") and ai.get("tp"):
         copy = [("Вход", str(ai['entry'])), ("SL", str(ai['sl'])), ("TP", str(ai['tp']))]
     icon = "🟢" if p['order'] == "BUY_STOP" else "🔴"
