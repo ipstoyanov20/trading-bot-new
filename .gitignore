@@ -3,3 +3,4 @@
 __pycache__/
 config_secrets.py
 firebase_credentials.json
+ml_data/
