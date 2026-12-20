@@ -1,6 +1,6 @@
 """News + hedge ADVISOR for XAUUSD on a $5K FundedNext challenge. It never sends, changes or closes orders.
 1) Writes to your phone (ntfy app) when price touches a Bollinger band, with Forex Factory news and AI advice.
-2) When you open a 0.01 trade by hand, it watches it and tells you to HOLD, CLOSE or open ONE hedge, with lots, SL and TP.
+2) When you open a 0.01 trade by hand, it watches it and tells you to HOLD, CLOSE or open a hedge (up to MAX_HEDGES), with lots, SL and TP.
 Run:  python crossover_bot_5k.py      (phase 2:  set PHASE=2  first)
 """
 import os, json, time, logging, subprocess, threading
@@ -42,15 +42,15 @@ START_BALANCE = 5000.0
 PHASE = int(os.environ.get("PHASE", "1"))            # 1 = +$400, 2 = +$200
 TARGET_USD = {1: 400.0, 2: 200.0}[PHASE]
 FIRM_DAILY_LOSS, FIRM_TOTAL_LOSS = 200.0, 400.0     # FundedNext limits: breaking one ends the challenge
-MY_DAILY_STOP = 80.0                                # my own stop, far from the limit
+MY_DAILY_STOP = 100.0                               # my own stop: one full loss ends the day
 MY_TOTAL_STOP = 350.0                               # warn before the 400 limit
 
 # --- One trade and its hedge (all in $; 0.01 lot of gold = $1 per $1 of price) ---
 MAX_NET_LOT = 0.01          # real exposure never goes above this, before or after a hedge
-MAX_HEDGES = 1              # simulation: more hedges or earlier hedges pass less often
-BASKET_MAX_LOSS = 40.0      # the trade plus its hedge may lose this much together, never more
+MAX_HEDGES = 4              # hedges after the original trade; each one costs about one step of the loss budget
+BASKET_MAX_LOSS = 100.0     # the trade plus all its hedges may lose this much together (4 hedges do not fit in less)
 TRADE_TARGET = 100.0        # take profit of a trade without a hedge (simulation: best with one hedge)
-BASKET_TARGET = 20.0        # a hedged pair is closed at this total profit
+BASKET_TARGET = 200.0       # a hedged trade is closed at this total profit
 PROFIT_CHECK = 40.0         # from this profit on, the AI may advise taking it early if the trend turns
 COACH_EVERY_MIN = 10        # regular "what is happening and what to do" message while a trade is open
 STEP_ATR, STEP_MIN, STEP_MAX = 1.5, 15.0, 20.0      # hedge is considered after this move against you ($ of price)
@@ -409,7 +409,7 @@ def options(ts, bid, ask, usd, atr, trend, news_near):
     if pnl <= -BASKET_MAX_LOSS:
         return ["CLOSE"], "CLOSE", f"Достигнат е максималният риск от ${BASKET_MAX_LOSS:.0f} за тази идея."
     if hedges and pnl >= BASKET_TARGET:
-        return ["CLOSE"], "CLOSE", f"Общата печалба на двойката е ${pnl:.2f}. Целта е достигната."
+        return ["CLOSE"], "CLOSE", f"Общата печалба на всички сделки е ${pnl:.2f}. Целта е достигната."
     if not hedges and pnl >= TRADE_TARGET:
         return ["CLOSE"], "CLOSE", f"Печалбата е ${pnl:.2f}. Целта от ${TRADE_TARGET:.0f} е достигната."
     if n == 0:
@@ -423,7 +423,7 @@ def options(ts, bid, ask, usd, atr, trend, news_near):
     if moved < step:
         return ["HOLD"], "HOLD", "Движението срещу теб още е нормално."
     if hedges >= MAX_HEDGES:
-        return ["HOLD", "CLOSE"], "CLOSE", f"Вече има {hedges} хедж. Още един само увеличава разхода."
+        return ["HOLD", "CLOSE"], "CLOSE", f"Вече има {hedges} от {MAX_HEDGES} хеджа. Повече не се отварят."
     if abs(n) > MAX_NET_LOT + 1e-9:
         return ["HOLD", "CLOSE"], "CLOSE", f"Размерът {abs(n):.2f} лота е над {MAX_NET_LOT:.2f}. Не хеджирай, намали."
     if news_near:
@@ -550,13 +550,13 @@ def advice_text(s, action, why):
     if action == "HEDGE":
         after = with_hedge(s["ts"], s["bid"], s["ask"], s["usd"])
         h, lv = after[-1], exit_levels(after, s["bid"], s["ask"], s["usd"], BASKET_TARGET, BASKET_MAX_LOSS)
-        L += ["", f"1) Отвори {side_bg(h.side)} {h.lots:.2f} {SYMBOL} на пазарна цена (около {h.open:.2f}).",
+        L += ["", f"Хедж {count_hedges(after)} от {MAX_HEDGES}.", f"1) Отвори {side_bg(h.side)} {h.lots:.2f} {SYMBOL} на пазарна цена (около {h.open:.2f}).",
               "2) Веднага сложи тези SL и TP:"] + levels_text(after, lv)
         L += [f"При {lv['win']:.2f} всичко се затваря с около +${BASKET_TARGET:.0f}.",
               f"При {lv['loss']:.2f} всичко се затваря с около -${BASKET_MAX_LOSS:.0f}.",
               "Ако цената вече е избягала с повече от $2, не гони. Изчакай ново съобщение."]
     elif action == "CLOSE":
-        L += ["", "Затвори всички сделки по " + SYMBOL + ". Първо по-голямата."]
+        L += ["", "Затвори всички сделки по " + SYMBOL + ". Започни от по-големите."]
     else:
         L += ["", "Не отваряй нищо. Не мести SL по-далеч."]
     return "\n".join(L)
@@ -576,8 +576,9 @@ def plan_text(s):
     L += ["", "Стъпка 1: сложи тези SL и TP в MT5:"] + levels_text(ts, lv)
     L += ["Стъпка 2: не пипай нищо и чакай моите съобщения.", "",
           f"Най-доброто: около +${targets(ts):.0f}. Най-лошото: около -${BASKET_MAX_LOSS:.0f}."]
-    if not hedged:
-        L.append(f"Ако цената тръгне с ${hedge_step(s['atr']):.0f} срещу теб, ще ти кажа дали да отвориш хедж.")
+    if count_hedges(ts) < MAX_HEDGES:
+        L.append(f"Ако цената тръгне с ${hedge_step(s['atr']):.0f} срещу {'последната сделка' if hedged else 'теб'}, ще ти кажа дали да отвориш "
+                 f"хедж {count_hedges(ts) + 1} от {MAX_HEDGES}.")
     return "\n".join(L)
 
 
@@ -600,14 +601,15 @@ def done_text(a):
                       "Стъпка 1: спри за 30 минути. Не отваряй веднага, за да си върнеш загуба." if a["day"] < 0 else
                       "Стъпка 1: почини си. Не бързай със следващата.",
                       f"Стъпка 2: днес можеш да рискуваш още ${max(risk, 0):.0f}. " +
-                      ("Една сделка рискува $40." if risk >= BASKET_MAX_LOSS else "Това е под $40, затова спри за днес."),
+                      (f"Една сделка рискува ${BASKET_MAX_LOSS:.0f}." if risk >= BASKET_MAX_LOSS else f"Това е под ${BASKET_MAX_LOSS:.0f}, затова спри за днес."),
                       "Стъпка 3: следващата сделка пак е 0.01, само една, със SL."])
 
 
 def ai_prompt(s, allowed):
     L = [f"Allowed actions: {allowed}", f"Open tickets: {[(side_bg(t.side), t.lots, t.open, round(t.pnl, 2)) for t in s['ts']]}",
          f"Bid {s['bid']}, ask {s['ask']}, M15 ATR {s['atr']:.2f}, trend score {s['trend']} (-3 down .. 3 up)",
-         f"Profit so far ${sum(t.pnl for t in s['ts']):.2f}, hard limit for this idea -${BASKET_MAX_LOSS}",
+         f"Profit so far ${sum(t.pnl for t in s['ts']):.2f}, hard limit for this idea -${BASKET_MAX_LOSS}, "
+         f"hedges used {count_hedges(s['ts'])} of {MAX_HEDGES}",
          f"News summary: {news_cache['text'] or 'not available'}"]
     for k, f in s["frames"].items():
         c = f.iloc[-40:][["time", "open", "high", "low", "close"]].copy()
@@ -658,7 +660,7 @@ class Advisor:
         # One leg of a hedged pair closed and the other is still open: the exposure is no longer balanced
         if len(self.known) > 1 and self.known - ids and ids <= self.known:
             return self.say("ORPHAN", tuple(sorted(ids)), "⚠️ Една част от хеджа се затвори",
-                            f"{status_text(s)}\nЗатвори и останалото сега. Планът за двойката вече не важи.")
+                            f"{status_text(s)}\nЗатвори и останалото сега. Планът вече не важи.")
         if ids != self.known:
             self.known, self.job, self.coach_job = ids, None, None
             key = tuple(sorted(ids))
