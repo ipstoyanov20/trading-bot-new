@@ -1,6 +1,6 @@
 """News + hedge ADVISOR for XAUUSD on a $5K FundedNext challenge. It never sends, changes or closes orders.
 1) Writes to your phone (ntfy app) when price touches a Bollinger band, with Forex Factory news and AI advice.
-2) When you open a 0.01 trade by hand, it watches it and tells you to HOLD, CLOSE or open a hedge (up to MAX_HEDGES), with lots, SL and TP.
+2) When you open a 0.1 trade by hand, it watches it and tells you to HOLD, CLOSE or open a hedge (up to MAX_HEDGES), with lots, SL and TP.
 Run:  python crossover_bot_5k.py      (phase 2:  set PHASE=2  first)
 """
 import os, json, time, logging, subprocess, threading
@@ -43,17 +43,17 @@ PHASE = int(os.environ.get("PHASE", "1"))            # 1 = +$400, 2 = +$200
 TARGET_USD = {1: 400.0, 2: 200.0}[PHASE]
 FIRM_DAILY_LOSS, FIRM_TOTAL_LOSS = 200.0, 400.0     # FundedNext limits: breaking one ends the challenge
 MY_DAILY_STOP = 100.0                               # my own stop: one full loss ends the day
-MY_TOTAL_STOP = 350.0                               # warn before the 400 limit
+MY_TOTAL_STOP = 300.0                               # with $100 per idea, one more loss still stays above the 400 limit
 
-# --- One trade and its hedge (all in $; 0.01 lot of gold = $1 per $1 of price) ---
-MAX_NET_LOT = 0.01          # real exposure never goes above this, before or after a hedge
-MAX_HEDGES = 4              # hedges after the original trade; each one costs about one step of the loss budget
+# --- One trade and its hedge (all in $; 0.1 lot of gold = $10 per $1 of price) ---
+MAX_NET_LOT = 0.10          # real exposure never goes above this, before or after a hedge
+MAX_HEDGES = 1              # at 0.1 the $100 limit is a $10 gold move: only 1 hedge fits (0 = hedge advice off)
 BASKET_MAX_LOSS = 100.0     # the trade plus all its hedges may lose this much together (4 hedges do not fit in less)
-TRADE_TARGET = 100.0        # take profit of a trade without a hedge (simulation: best with one hedge)
+TRADE_TARGET = 200.0        # take profit of a trade without a hedge ($20 gold move at 0.1)
 BASKET_TARGET = 200.0       # a hedged trade is closed at this total profit
-PROFIT_CHECK = 40.0         # from this profit on, the AI may advise taking it early if the trend turns
+PROFIT_CHECK = 100.0        # from this profit on, the AI may advise taking it early if the trend turns
 COACH_EVERY_MIN = 10        # regular "what is happening and what to do" message while a trade is open
-STEP_ATR, STEP_MIN, STEP_MAX = 1.5, 15.0, 20.0      # hedge is considered after this move against you ($ of price)
+STEP_ATR, STEP_MIN, STEP_MAX = 0.5, 4.0, 5.0        # hedge is considered after this move against you ($ of price; $40-50 at 0.1)
 MIN_ROOM = 0.75             # a hedge needs at least this part of a step left in the loss budget
 MAX_SPREAD = 0.80
 NEWS_BEFORE_MIN, NEWS_AFTER_MIN = 30, 15
@@ -596,13 +596,14 @@ def coach_text(s):
 
 
 def done_text(a):
-    left, risk = TARGET_USD - a["total"], MY_DAILY_STOP + a["day"]
+    left = TARGET_USD - a["total"]
+    risk = min(MY_DAILY_STOP + a["day"], FIRM_TOTAL_LOSS - 20 + a["total"])    # room today and room to the 400 limit
     return "\n".join([f"Днес: ${a['day']:.2f} | Фаза {PHASE}: ${a['total']:.2f} от ${TARGET_USD:.0f} | остават ${left:.2f}", "",
                       "Стъпка 1: спри за 30 минути. Не отваряй веднага, за да си върнеш загуба." if a["day"] < 0 else
                       "Стъпка 1: почини си. Не бързай със следващата.",
                       f"Стъпка 2: днес можеш да рискуваш още ${max(risk, 0):.0f}. " +
                       (f"Една сделка рискува ${BASKET_MAX_LOSS:.0f}." if risk >= BASKET_MAX_LOSS else f"Това е под ${BASKET_MAX_LOSS:.0f}, затова спри за днес."),
-                      "Стъпка 3: следващата сделка пак е 0.01, само една, със SL."])
+                      f"Стъпка 3: следващата сделка пак е {MAX_NET_LOT:.2f}, само една, със SL."])
 
 
 def ai_prompt(s, allowed):
@@ -758,7 +759,7 @@ def run():
     adv = Advisor()
     notify("🚀 Ботът е включен",
            f"Следя {SYMBOL} на {TF}: новини, ленти и AI съвет." +
-           (f"\nФаза {PHASE}: цел ${TARGET_USD:.0f}. Отвори 0.01 ръчно и ще ти пиша дали да държиш, "
+           (f"\nФаза {PHASE}: цел ${TARGET_USD:.0f}. Отвори {MAX_NET_LOT:.2f} ръчно и ще ти пиша дали да държиш, "
             "да затвориш или да отвориш хедж. Ботът само съветва." if hedge_on else ""))
     try:
         while True:
