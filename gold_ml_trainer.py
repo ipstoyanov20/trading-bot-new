@@ -3,7 +3,9 @@ Once a day it downloads M5 candles from MT5, trains on the past and tests on lat
 A model is saved only if its trades in those unseen months made money after costs.
   python gold_ml_trainer.py           run 24/7
   python gold_ml_trainer.py --once    one round, then exit
-Files in ml_data/: candles.csv, report.txt (last result), history.csv (one line per round), model.joblib (only if approved)
+Files in ml_data/: candles.csv, report.txt (last result), history.csv (one line per round), model.joblib (only if approved),
+prob_model.joblib (only if signals it gives 85%+ really hit take profit 85%+ of the time on unseen months; crossover_bot_5k.py
+uses it to trade a DEMO account by itself)
 Phone report: set NTFY_TOPIC to your ntfy topic name. Without it nothing is sent.
 """
 import os, sys, time, logging
@@ -12,7 +14,7 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 
 log = logging.getLogger("trainer")
 
@@ -31,6 +33,10 @@ RISK_USD = 50.0                                         # only for showing resul
 MIN_TRAIN_MONTHS, MIN_TRAIN_SIGNALS = 12, 1000
 MIN_EDGE = 0.05             # take a signal when the model expects at least +5% of the risk
 PASS_TRADES, PASS_T = 300, 2.5      # enough unseen trades, and a profit too large to be luck
+
+# The 85% exam: chance that take profit is hit before stop loss
+MIN_PROB = 0.85             # take a signal only when the model says 85% or more
+PROB_PASS_TRADES = 50       # and on unseen months at least this many such trades really won 85% or more
 
 
 # ---------- data ----------
@@ -120,11 +126,11 @@ def add_results(c, s):
     """Plays every signal on the real candles. result = profit after costs, as a part of the risk (-1 = full stop)."""
     t, o, h, l, cl = (c[k].to_numpy(float) for k in ("time", "open", "high", "low", "close"))
     spread = np.maximum(c["spread"].to_numpy(float), MIN_SPREAD)
-    res, start, end = [], [], []
+    res, start, end, hit = [], [], [], []
     for i, side, atr in zip(s.index, s["side"], s["atr"]):
         a, b = i + 1, i + 1 + MAX_HOLD
         if b > len(c) or t[a] - t[i] > 900:         # not finished yet, or the market was closed
-            res.append(np.nan), start.append(np.nan), end.append(np.nan)
+            res.append(np.nan), start.append(np.nan), end.append(np.nan), hit.append(np.nan)
             continue
         risk = STOP_ATR * atr
         ask = spread[a:b] if side < 0 else 0.0      # candles are bid prices: a sell closes at the ask
@@ -134,13 +140,14 @@ def add_results(c, s):
         goal = side * (best - (entry + side * risk)) >= 0
         k_stop, k_goal = (int(x.argmax()) if x.any() else MAX_HOLD for x in (stop, goal))
         if k_stop <= k_goal and k_stop < MAX_HOLD:          # both in one candle counts as a stop
-            k, gain = k_stop, min(-risk, side * (opened[k_stop] - entry)) if k_stop else -risk      # a gap fills worse than the stop
+            k, gain, won = k_stop, min(-risk, side * (opened[k_stop] - entry)) if k_stop else -risk, 0      # a gap fills worse than the stop
         elif k_goal < MAX_HOLD:
-            k, gain = k_goal, risk
+            k, gain, won = k_goal, risk, 1
         else:
-            k, gain = MAX_HOLD - 1, side * (cl[b - 1] + (spread[b - 1] if side < 0 else 0.0) - entry)
+            k, gain, won = MAX_HOLD - 1, side * (cl[b - 1] + (spread[b - 1] if side < 0 else 0.0) - entry), 0
+        hit.append(won)
         res.append((gain - 2 * SLIPPAGE - COMMISSION) / risk), start.append(t[a]), end.append(t[a + k] + 300)
-    s = s.assign(result=res, start=start, end=end).dropna(subset=["result"])
+    s = s.assign(result=res, start=start, end=end, hit=hit).dropna(subset=["result"])
     s["month"] = pd.to_datetime(s["start"], unit="s").dt.to_period("M")
     return s
 
@@ -151,14 +158,20 @@ def fit(s):
     return m.fit(s[FEATURES], s["result"])
 
 
+def fit_prob(s):
+    m = HistGradientBoostingClassifier(max_iter=150, learning_rate=0.05, max_depth=3, min_samples_leaf=200, l2_regularization=1.0, random_state=0)
+    return m.fit(s[FEATURES], s["hit"].astype(int))
+
+
 def walk_forward(s):
     """For each month: train only on trades that were closed before it, then predict it. Every prediction is on unseen data."""
     out = []
     for m in pd.period_range(s["month"].min() + MIN_TRAIN_MONTHS, s["month"].max(), freq="M"):
         past, now = s[s["end"] < m.start_time.timestamp()], s[s["month"] == m]
         if len(past) >= MIN_TRAIN_SIGNALS and len(now):
-            out.append(now.assign(pred=fit(past).predict(now[FEATURES])))
-    return pd.concat(out) if out else s.iloc[:0].assign(pred=[])
+            prob = fit_prob(past).predict_proba(now[FEATURES])[:, 1] if past["hit"].nunique() > 1 else np.zeros(len(now))
+            out.append(now.assign(pred=fit(past).predict(now[FEATURES]), prob=prob))
+    return pd.concat(out) if out else s.iloc[:0].assign(pred=[], prob=[])
 
 
 def one_at_a_time(s):
@@ -195,6 +208,22 @@ def examine(seen):
     return not why, why, a, b
 
 
+def examine_prob(seen):
+    """The 85% exam on unseen months. Returns (passed, reasons, trades, real take-profit rate %, average $ per trade)."""
+    taken = one_at_a_time(seen[seen["prob"] >= MIN_PROB])
+    n = len(taken)
+    rate = 100 * taken["hit"].mean() if n else 0.0
+    avg = taken["result"].mean() * RISK_USD if n else 0.0
+    why = []
+    if n < PROB_PASS_TRADES:
+        why.append(f"само {n} сделки с {MIN_PROB:.0%}+, трябват {PROB_PASS_TRADES}")
+    if n and rate < 100 * MIN_PROB:
+        why.append(f"в действителност TP е ударен само в {rate:.0f}% от тях")
+    if n and avg <= 0:
+        why.append("не печелят след разходи")
+    return not why, why, n, rate, avg
+
+
 def report_text(c, s, seen, passed, why, a, b):
     day = lambda x: f"{pd.to_datetime(x, unit='s'):%d.%m.%Y}"
     row = lambda n, x: (f"{n}: {x['trades']} сделки, {x['wins']:.0f}% печеливши, средно ${x['avg']:+.2f}, общо ${x['total']:+,.0f}, "
@@ -215,7 +244,11 @@ def train_round(c):
     if not len(seen):
         return False, f"⛔ Малко история: {len(c):,} свещи, {len(s):,} сигнала. Трябват поне {MIN_TRAIN_MONTHS + 1} месеца."
     passed, why, a, b = examine(seen)
-    text = report_text(c, s, seen, passed, why, a, b)
+    ok85, why85, n85, rate85, avg85 = examine_prob(seen)
+    text = report_text(c, s, seen, passed, why, a, b) + "\n" + "\n".join(
+        [("✅ 85% ИЗПИТ МИНАТ: демо ботът може да търгува сам" if ok85 else "⛔ 85% ИЗПИТ НЕ Е МИНАТ: демо ботът няма да отваря сделки"),
+         f"Сигнали с {MIN_PROB:.0%}+ на непознати месеци: {n85}, TP ударен в {rate85:.0f}%, средно ${avg85:+.2f}"] +
+        (["Защо не: " + "; ".join(why85)] if why85 else []))
     DATA.mkdir(exist_ok=True)
     model = DATA / "model.joblib"
     if passed:
@@ -223,7 +256,14 @@ def train_round(c):
         os.replace(DATA / "model.tmp", model)
     elif model.exists():
         os.replace(model, DATA / "model_rejected.joblib")       # a model that stopped passing must not be used
-    line = pd.DataFrame([{"utc": f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M}", "approved": passed, "candles": len(c), "signals": len(s),
+    prob_model = DATA / "prob_model.joblib"
+    if ok85:
+        joblib.dump({"model": fit_prob(s), "features": FEATURES, "min_prob": MIN_PROB, "stop_atr": STOP_ATR, "max_hold": MAX_HOLD,
+                     "trained_to": float(s["end"].max()), "made": time.time(), "exam_trades": n85, "exam_rate": rate85}, DATA / "prob.tmp")
+        os.replace(DATA / "prob.tmp", prob_model)
+    elif prob_model.exists():
+        os.replace(prob_model, DATA / "prob_model_rejected.joblib")     # failed the exam again: the bot must stop using it
+    line = pd.DataFrame([{"utc": f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M}", "approved": passed, "candles": len(c), "signals": len(s), "exam85": ok85, "exam85_trades": n85, "exam85_rate": round(rate85, 1),
                           **{f"model_{k}": round(float(v), 2) for k, v in a.items()}, **{f"all_{k}": round(float(v), 2) for k, v in b.items()}}])
     line.to_csv(DATA / "history.csv", mode="a", header=not (DATA / "history.csv").exists(), index=False)
     return passed, text
