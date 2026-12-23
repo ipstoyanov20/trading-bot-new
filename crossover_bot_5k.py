@@ -25,7 +25,7 @@ except Exception:
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 log = logging.getLogger(__name__)
 
-SYMBOL, TF, BB_PERIOD, BB_DEV, RSI_PERIOD = "XAUUSD", "M5", 20, 2.0, 14
+SYMBOL, TF, BB_PERIOD, BB_DEV, RSI_PERIOD = os.environ.get("BOT_SYMBOL", "XAUUSD"), "M5", 20, 2.0, 14    # set BOT_SYMBOL=XAUUSD.m if your broker names gold differently
 TIMEFRAME, TF_MIN = {"M5": (mt5.TIMEFRAME_M5, 5), "M15": (mt5.TIMEFRAME_M15, 15), "M30": (mt5.TIMEFRAME_M30, 30),
                      "H1": (mt5.TIMEFRAME_H1, 60), "H4": (mt5.TIMEFRAME_H4, 240)}[TF]
 NEWS_CURRENCIES = {"XAUUSD": ["USD"], "EURGBP": ["EUR", "GBP"], "EURUSD": ["EUR", "USD"],
@@ -769,8 +769,40 @@ class Advisor:
 
 
 # ==================== AUTO TRADER (DEMO ONLY) ====================
+PROP_FIRMS = ("fundednext", "ftmo", "the5ers", "fundingpips", "alphacapital", "fxify", "funded")
+
+
 def is_demo(acc):
-    return acc is not None and acc.trade_mode == getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0)
+    return acc is not None and getattr(acc, "trade_mode", -1) == getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0)
+
+
+def is_prop(acc):
+    """Prop-firm challenges often show as DEMO in MT5, so the server and company names are checked too."""
+    name = f"{getattr(acc, 'server', '')} {getattr(acc, 'company', '')}".lower().replace(" ", "")
+    return any(w in name for w in PROP_FIRMS)
+
+
+def bot_trading_problems():
+    """Why the bot cannot open trades right now, in Bulgarian. An empty list = it can."""
+    acc, term, info = mt5.account_info(), mt5.terminal_info(), mt5.symbol_info(SYMBOL)
+    out = []
+    if acc is None:
+        return ["MT5 не е свързан със сметка"]
+    if not is_demo(acc):
+        out.append(f"сметката {acc.login} не е демо")
+    if is_prop(acc):
+        out.append(f"сметката {acc.login} е на {acc.server}: при проп фирмите ботът не търгува сам")
+    if term is not None and not getattr(term, "trade_allowed", True):
+        out.append("бутонът Algo Trading в MT5 е изключен: натисни го горе в лентата, да стане зелен")
+    if not getattr(acc, "trade_expert", True):
+        out.append("сметката не позволява търговия от бот/EA")
+    if info is None:
+        out.append(f"символът {SYMBOL} го няма при брокера: виж името в Market Watch и пусни  set BOT_SYMBOL=името")
+    elif getattr(info, "trade_mode", 4) == 0:
+        out.append(f"търговията със {SYMBOL} е забранена в момента")
+    elif mt5.symbol_info_tick(SYMBOL) is None:
+        out.append(f"няма цена за {SYMBOL} (пазарът е затворен или символът не е в Market Watch)")
+    return out
 
 
 def load_model():
@@ -883,8 +915,8 @@ class AutoTrader:
             return
         acc, tick, info = mt5.account_info(), mt5.symbol_info_tick(SYMBOL), mt5.symbol_info(SYMBOL)
         why = None
-        if not is_demo(acc):
-            why = "сметката не е демо"
+        if not is_demo(acc) or is_prop(acc):
+            why = "сметката не е обикновено демо"
         elif near_news(datetime.now(timezone.utc)) != []:
             why = "важна новина е близо или календарът не се зареди"
         elif tick.ask - tick.bid > MAX_SPREAD:
@@ -918,6 +950,21 @@ class WildTrader:
         self.notify, self.rnd = send or notify, rnd or random.Random()
         self.started, self.next_open, self.last_order, self.last_close = False, 0.0, 0.0, 0.0
         self.baskets = {"won": 0, "lost": 0, "usd": 0.0}
+        self.checked, self.problems = 0.0, None
+
+    def blocked(self):
+        """Checks every 30 s why trading is impossible and says it once, then again only when it changes."""
+        if time.time() - self.checked >= 30 or self.problems is None:
+            self.checked = time.time()
+            now = bot_trading_problems()
+            if now != self.problems:
+                if now:
+                    log.warning("🎲 Wild trading waits: " + "; ".join(now))
+                    self.notify("⛔ Не мога да търгувам", "\n".join("• " + x for x in now))
+                elif self.problems:
+                    self.notify("✅ Вече мога да търгувам", "Започвам.")
+            self.problems = now
+        return bool(self.problems)
 
     def mine(self):
         ps = mt5.positions_get(symbol=SYMBOL)
@@ -957,8 +1004,10 @@ class WildTrader:
         self.next_open = time.time() + WILD_PAUSE_SEC
 
     def step(self, server_ts):
+        if self.blocked():
+            return
         ps = self.mine()
-        if ps is None or not is_demo(mt5.account_info()):
+        if ps is None:
             return
         tick = mt5.symbol_info_tick(SYMBOL)
         if tick is None or time.time() - self.last_order < 3:      # let MT5 show the last order first
@@ -1010,22 +1059,28 @@ def run():
     adv = Advisor()
     auto, wild = None, None
     if WILD_TRADE:
-        if is_demo(acc):
+        if is_demo(acc) and not is_prop(acc):
             wild = WildTrader()
             log.warning(f"🎲 WILD_TRADE is ON (demo account {acc.login}): random {WILD_LOT} trades and hedges, no strategy.")
             notify("🎲 Случайно търгуване е включено (демо)",
                    f"Първо тестова сделка {WILD_LOT}, после случайни сделки с хеджове до обща печалба ${WILD_TARGET:.0f} "
                    f"или загуба ${WILD_MAX_LOSS:.0f}.")
         else:
-            log.error("WILD_TRADE=1, but this is NOT a demo account. Wild trading stays OFF.")
-            notify("⛔ Случайното търгуване е изключено", "Сметката не е демо. Ботът търгува сам само на демо.")
+            why = "\n".join("• " + x for x in bot_trading_problems()) or "Сметката не е обикновено демо."
+            log.error("WILD_TRADE=1, but this is not a plain demo account. Wild trading stays OFF.")
+            notify("⛔ Случайното търгуване е изключено", why)
     elif AUTO_TRADE:
-        if is_demo(acc):
+        if is_demo(acc) and not is_prop(acc):
             auto = AutoTrader()
             log.warning(f"🤖 AUTO_TRADE is ON (demo account {acc.login}): the bot opens {AUTO_LOT} trades by itself.")
         else:
             log.error("AUTO_TRADE=1, but this is NOT a demo account. Automatic trading stays OFF.")
             notify("⛔ Автоматичното търгуване е изключено", "Сметката не е демо. Ботът отваря сделки само на демо.")
+    if acc:
+        log.info(f"Account {getattr(acc, 'login', '?')} | {getattr(acc, 'server', '?')} | {getattr(acc, 'company', '?')} | {'DEMO' if is_demo(acc) else 'REAL'} | "
+                 f"WILD_TRADE={'1' if WILD_TRADE else 'off'} AUTO_TRADE={'1' if AUTO_TRADE else 'off'} | symbol {SYMBOL}")
+    if not (WILD_TRADE or AUTO_TRADE):
+        log.info("No automatic trading: in this CMD window run  set WILD_TRADE=1  before starting the bot.")
     notify("🚀 Ботът е включен",
            f"Следя {SYMBOL} на {TF}: новини, ленти и AI съвет." +
            (f"\nФаза {PHASE}: цел ${TARGET_USD:.0f}. Отвори {MAX_NET_LOT:.2f} ръчно и ще ти пиша дали да държиш, "
