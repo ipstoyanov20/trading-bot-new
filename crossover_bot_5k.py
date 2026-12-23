@@ -945,12 +945,30 @@ class AutoTrader:
 
 
 # ==================== WILD TRADER (DEMO ONLY, NO STRATEGY) ====================
+def resolve_symbol():
+    """Brokers name gold differently (XAUUSD, XAUUSD.s, XAUUSDm, GOLD...). Use the first tradeable one."""
+    global SYMBOL
+    info = mt5.symbol_info(SYMBOL)
+    if info is not None and getattr(info, "trade_mode", 4) != 0:
+        return SYMBOL
+    found = []
+    for mask in (SYMBOL + "*", "XAUUSD*", "GOLD*"):
+        found += [s for s in (mt5.symbols_get(mask) or ()) if getattr(s, "trade_mode", 4) != 0 and s not in found]
+    if not found:
+        return None
+    old, SYMBOL = SYMBOL, found[0].name
+    mt5.symbol_select(SYMBOL, True)
+    log.warning(f"{old} is not tradeable at this broker. Using {SYMBOL} (all found: {[s.name for s in found]}).")
+    return SYMBOL
+
+
 class WildTrader:
     def __init__(self, send=None, rnd=None):
         self.notify, self.rnd = send or notify, rnd or random.Random()
         self.started, self.next_open, self.last_order, self.last_close = False, 0.0, 0.0, 0.0
         self.baskets = {"won": 0, "lost": 0, "usd": 0.0}
         self.checked, self.problems = 0.0, None
+        self.day = [None, 0.0]          # [date, $ closed today]: counted from prices, so it works on USD and cent accounts
 
     def blocked(self):
         """Checks every 30 s why trading is impossible and says it once, then again only when it changes."""
@@ -998,6 +1016,7 @@ class WildTrader:
             return self.notify("⚠️ Не затворих всичко", "Ще опитам пак след 10 секунди.\n" + "\n".join(bad))
         self.baskets["won" if pnl > 0 else "lost"] += 1
         self.baskets["usd"] += pnl
+        self.day[1] += pnl
         b = self.baskets
         self.notify(title, f"{len(ps)} сделки затворени: ${pnl:+.2f}\nДосега: {b['won']} на печалба, {b['lost']} на загуба, "
                            f"общо ${b['usd']:+.2f}")
@@ -1012,20 +1031,24 @@ class WildTrader:
         tick = mt5.symbol_info_tick(SYMBOL)
         if tick is None or time.time() - self.last_order < 3:      # let MT5 show the last order first
             return
+        contract = getattr(mt5.symbol_info(SYMBOL), "trade_contract_size", 100) or 100
+        today = datetime.fromtimestamp(server_ts, timezone.utc).date()
+        if self.day[0] != today:
+            self.day = [today, 0.0]
         if not ps:
             if not self.started:
                 self.started = True
                 return self.open(self.rnd.choice((1, -1)), WILD_LOT, "🧪 Тестова сделка (демо)", "Проверка, че ботът може да търгува.")
             if time.time() < self.next_open or tick.ask - tick.bid > MAX_SPREAD:
                 return
-            a = account_state(server_ts)
-            if a is None or a["day"] <= -MY_DAILY_STOP:
+            if self.day[1] <= -MY_DAILY_STOP:
                 return
             return self.open(self.rnd.choice((1, -1)), WILD_LOT, "🎲 Нова случайна сделка (демо)", "Без стратегия.")
         self.started = True
         ts = [Ticket(p.ticket, 1 if p.type == mt5.POSITION_TYPE_BUY else -1, p.volume, p.price_open, p.profit + p.swap, p.time)
               for p in ps]
-        pnl = sum(t.pnl for t in ts)
+        # $ as on a normal USD account (0.01 lot = $1 per $1 of gold), whatever the account currency
+        pnl = sum(t.side * ((tick.bid if t.side > 0 else tick.ask) - t.open) * t.lots * contract for t in ts)
         if pnl >= WILD_TARGET:
             return self.close_all(ps, "✅ Всички сделки са на печалба", pnl)
         if pnl <= -WILD_MAX_LOSS:
@@ -1047,6 +1070,9 @@ def run():
         log.error(f"MT5 init failed: {mt5.last_error()}. Retrying in 10s...")
         time.sleep(10)
     mt5.symbol_select(SYMBOL, True)
+    if resolve_symbol() is None:
+        log.error(f"No gold symbol found at this broker (tried {SYMBOL}, XAUUSD*, GOLD*). Set BOT_SYMBOL to the name in Market Watch.")
+        notify("⛔ Не намирам златото", f"Няма {SYMBOL} при брокера. Виж името в Market Watch и пусни  set BOT_SYMBOL=името")
     log.info(f"🚀 News + hedge bot | {SYMBOL} {TF} | news: {'/'.join(NEWS_CURRENCIES)} {NEWS_IMPACTS} | "
              f"AI={AI_PROVIDER if AI_ENABLED and API_KEY else 'off'}")
     log.info(f"📱 Phone alerts: ntfy app, topic '{NTFY_TOPIC}'")
@@ -1077,7 +1103,7 @@ def run():
             log.error("AUTO_TRADE=1, but this is NOT a demo account. Automatic trading stays OFF.")
             notify("⛔ Автоматичното търгуване е изключено", "Сметката не е демо. Ботът отваря сделки само на демо.")
     if acc:
-        log.info(f"Account {getattr(acc, 'login', '?')} | {getattr(acc, 'server', '?')} | {getattr(acc, 'company', '?')} | {'DEMO' if is_demo(acc) else 'REAL'} | "
+        log.info(f"Account {getattr(acc, 'login', '?')} | {getattr(acc, 'server', '?')} | {getattr(acc, 'company', '?')} | {getattr(acc, 'currency', '?')} | {'DEMO' if is_demo(acc) else 'REAL'} | "
                  f"WILD_TRADE={'1' if WILD_TRADE else 'off'} AUTO_TRADE={'1' if AUTO_TRADE else 'off'} | symbol {SYMBOL}")
     if not (WILD_TRADE or AUTO_TRADE):
         log.info("No automatic trading: in this CMD window run  set WILD_TRADE=1  before starting the bot.")
@@ -1102,8 +1128,10 @@ def run():
                         adv.step(s)
                 if auto or wild:
                     tick = mt5.symbol_info_tick(SYMBOL)
-                    if tick:
-                        (wild or auto).step(tick.time)
+                    if wild:
+                        wild.step(tick.time if tick else int(time.time()))     # without a price it says why
+                    elif tick:
+                        auto.step(tick.time)
                 now = datetime.now(timezone.utc)
                 calendar_alerts(now)
                 df = get_candles()
