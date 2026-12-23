@@ -3,9 +3,11 @@
 2) When you open a 0.1 trade by hand, it watches it and tells you to HOLD, CLOSE or open a hedge (up to MAX_HEDGES), with lots, SL and TP.
 3) Only with  set AUTO_TRADE=1  and only on a DEMO account: opens 0.01 trades BY ITSELF, but only when the model from
    gold_ml_trainer.py says 85%+ that take profit is hit before stop loss AND passed that exam on unseen months.
+4) Only with  set WILD_TRADE=1  and only on a DEMO account: opens a 0.01 test trade at start, then random 0.01 trades
+   with no strategy, and hedges each one until all its trades together are in profit (or WILD_MAX_LOSS is reached).
 Run:  python crossover_bot_5k.py      (phase 2:  set PHASE=2  first)
 """
-import os, json, time, logging, subprocess, threading
+import os, json, time, logging, random, subprocess, threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -81,6 +83,16 @@ MODEL_FILE = Path(__file__).resolve().parent / "ml_data" / "prob_model.joblib"
 MODEL_MAX_AGE_DAYS = 3                  # the trainer makes a new one every day; an old one is not used
 AUTO_ENTRY_SEC = 60                     # enter only in the first minute of the new candle, as in the training
 AUTO_DEVIATION = 30
+
+# --- Wild trading: DEMO account only, no strategy ---
+WILD_TRADE = os.environ.get("WILD_TRADE") == "1"
+WILD_LOT = 0.01
+WILD_MAGIC = 850086
+WILD_STEP = 5.0             # hedge when the last trade is $5 of gold price against you
+WILD_TARGET = 5.0           # close everything when all trades together make this much
+WILD_MAX_HEDGES = 10        # more hedges are refused (total lots grow by 0.02 with each one)
+WILD_MAX_LOSS = 150.0       # close everything at this total loss, so one bad basket cannot empty the account
+WILD_PAUSE_SEC = 60         # wait between baskets
 
 BAND_BG = {"UPPER": "горната лента", "MIDDLE": "средната линия", "LOWER": "долната лента"}
 BIAS_BG = {"UP": "по-скоро нагоре", "DOWN": "по-скоро надолу", "NEUTRAL": "неясно"}
@@ -494,7 +506,7 @@ def read_tickets():
         return None
     out = []
     for p in ps:
-        if getattr(p, "magic", 0) == AUTO_MAGIC:
+        if getattr(p, "magic", 0) in (AUTO_MAGIC, WILD_MAGIC):
             continue
         deals = mt5.history_deals_get(position=p.ticket) or []
         com = sum(d.commission for d in deals)
@@ -900,6 +912,87 @@ class AutoTrader:
                     if res else f"Грешка: {err}")
 
 
+# ==================== WILD TRADER (DEMO ONLY, NO STRATEGY) ====================
+class WildTrader:
+    def __init__(self, send=None, rnd=None):
+        self.notify, self.rnd = send or notify, rnd or random.Random()
+        self.started, self.next_open, self.last_order, self.last_close = False, 0.0, 0.0, 0.0
+        self.baskets = {"won": 0, "lost": 0, "usd": 0.0}
+
+    def mine(self):
+        ps = mt5.positions_get(symbol=SYMBOL)
+        return None if ps is None else [p for p in ps if p.magic == WILD_MAGIC]
+
+    def open(self, side, lots, title, why):
+        tick = mt5.symbol_info_tick(SYMBOL)
+        price = tick.ask if side > 0 else tick.bid
+        self.last_order = time.time()
+        res, err = send_order({"action": mt5.TRADE_ACTION_DEAL, "symbol": SYMBOL, "volume": lots, "price": price,
+                               "type": mt5.ORDER_TYPE_BUY if side > 0 else mt5.ORDER_TYPE_SELL, "deviation": AUTO_DEVIATION,
+                               "magic": WILD_MAGIC, "comment": "wild", "type_time": mt5.ORDER_TIME_GTC})
+        self.notify(title if res else "⚠️ Сделката не се отвори",
+                    f"{'BUY' if side > 0 else 'SELL'} {lots:.2f} @ {price:.2f}. {why}" if res else f"Грешка: {err}")
+        return res
+
+    def close_all(self, ps, title, pnl):
+        if time.time() - self.last_close < 10:          # a failing close is not retried every second
+            return
+        self.last_close, bad = time.time(), []
+        tick = mt5.symbol_info_tick(SYMBOL)
+        for p in sorted(ps, key=lambda p: -p.volume):    # the biggest first
+            buy = p.type == mt5.POSITION_TYPE_BUY
+            res, err = send_order({"action": mt5.TRADE_ACTION_DEAL, "symbol": SYMBOL, "volume": p.volume, "position": p.ticket,
+                                   "type": mt5.ORDER_TYPE_SELL if buy else mt5.ORDER_TYPE_BUY, "price": tick.bid if buy else tick.ask,
+                                   "deviation": AUTO_DEVIATION, "magic": WILD_MAGIC, "comment": "wild close",
+                                   "type_time": mt5.ORDER_TIME_GTC})
+            if res is None:
+                bad.append(f"#{p.ticket}: {err}")
+        if bad:
+            return self.notify("⚠️ Не затворих всичко", "Ще опитам пак след 10 секунди.\n" + "\n".join(bad))
+        self.baskets["won" if pnl > 0 else "lost"] += 1
+        self.baskets["usd"] += pnl
+        b = self.baskets
+        self.notify(title, f"{len(ps)} сделки затворени: ${pnl:+.2f}\nДосега: {b['won']} на печалба, {b['lost']} на загуба, "
+                           f"общо ${b['usd']:+.2f}")
+        self.next_open = time.time() + WILD_PAUSE_SEC
+
+    def step(self, server_ts):
+        ps = self.mine()
+        if ps is None or not is_demo(mt5.account_info()):
+            return
+        tick = mt5.symbol_info_tick(SYMBOL)
+        if tick is None or time.time() - self.last_order < 3:      # let MT5 show the last order first
+            return
+        if not ps:
+            if not self.started:
+                self.started = True
+                return self.open(self.rnd.choice((1, -1)), WILD_LOT, "🧪 Тестова сделка (демо)", "Проверка, че ботът може да търгува.")
+            if time.time() < self.next_open or tick.ask - tick.bid > MAX_SPREAD:
+                return
+            a = account_state(server_ts)
+            if a is None or a["day"] <= -MY_DAILY_STOP:
+                return
+            return self.open(self.rnd.choice((1, -1)), WILD_LOT, "🎲 Нова случайна сделка (демо)", "Без стратегия.")
+        self.started = True
+        ts = [Ticket(p.ticket, 1 if p.type == mt5.POSITION_TYPE_BUY else -1, p.volume, p.price_open, p.profit + p.swap, p.time)
+              for p in ps]
+        pnl = sum(t.pnl for t in ts)
+        if pnl >= WILD_TARGET:
+            return self.close_all(ps, "✅ Всички сделки са на печалба", pnl)
+        if pnl <= -WILD_MAX_LOSS:
+            return self.close_all(ps, f"🛑 Загуба ${WILD_MAX_LOSS:.0f}: затворих всичко", pnl)
+        hedges = count_hedges(ts)
+        if hedges >= WILD_MAX_HEDGES:
+            return
+        last = max(ts, key=lambda t: (t.time, t.ticket))
+        moved = last.side * (last.open - (tick.bid if last.side > 0 else tick.ask))
+        if moved >= WILD_STEP:
+            n = net_lots(ts)
+            side = -1 if n > 0 else 1 if n < 0 else -last.side
+            lots = round(2 * abs(n), 2) or WILD_LOT
+            self.open(side, lots, f"🛡 Хедж {hedges + 1} от {WILD_MAX_HEDGES} (демо)", f"Общо сега: ${pnl:+.2f}.")
+
+
 def run():
     while not mt5.initialize():
         log.error(f"MT5 init failed: {mt5.last_error()}. Retrying in 10s...")
@@ -915,8 +1008,18 @@ def run():
     if acc and not START_BALANCE * 0.9 <= acc.balance <= START_BALANCE * 1.1:
         log.warning(f"Balance is {acc.balance:.2f}. START_BALANCE is {START_BALANCE:.0f}: is this the right account?")
     adv = Advisor()
-    auto = None
-    if AUTO_TRADE:
+    auto, wild = None, None
+    if WILD_TRADE:
+        if is_demo(acc):
+            wild = WildTrader()
+            log.warning(f"🎲 WILD_TRADE is ON (demo account {acc.login}): random {WILD_LOT} trades and hedges, no strategy.")
+            notify("🎲 Случайно търгуване е включено (демо)",
+                   f"Първо тестова сделка {WILD_LOT}, после случайни сделки с хеджове до обща печалба ${WILD_TARGET:.0f} "
+                   f"или загуба ${WILD_MAX_LOSS:.0f}.")
+        else:
+            log.error("WILD_TRADE=1, but this is NOT a demo account. Wild trading stays OFF.")
+            notify("⛔ Случайното търгуване е изключено", "Сметката не е демо. Ботът търгува сам само на демо.")
+    elif AUTO_TRADE:
         if is_demo(acc):
             auto = AutoTrader()
             log.warning(f"🤖 AUTO_TRADE is ON (demo account {acc.login}): the bot opens {AUTO_LOT} trades by itself.")
@@ -942,10 +1045,10 @@ def run():
                         if s["ts"]:
                             POOL.submit(news_summary)       # refreshes at most once an hour
                         adv.step(s)
-                if auto:
+                if auto or wild:
                     tick = mt5.symbol_info_tick(SYMBOL)
                     if tick:
-                        auto.step(tick.time)
+                        (wild or auto).step(tick.time)
                 now = datetime.now(timezone.utc)
                 calendar_alerts(now)
                 df = get_candles()
