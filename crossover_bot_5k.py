@@ -88,7 +88,7 @@ AUTO_DEVIATION = 30
 WILD_TRADE = os.environ.get("WILD_TRADE") == "1"
 WILD_LOT = 0.01
 WILD_MAGIC = 850086
-WILD_STEP = 5.0             # hedge when the last trade is $5 of gold price against you
+WILD_HEDGE_AT_LOSS = 1.0    # hedge when the last trade alone is $1 in loss (spread included; $ as on a USD account)
 WILD_TARGET = 5.0           # close everything when all trades together make this much
 WILD_MAX_HEDGES = 10        # more hedges are refused (total lots grow by 0.02 with each one)
 WILD_MAX_LOSS = 150.0       # close everything at this total loss, so one bad basket cannot empty the account
@@ -994,10 +994,10 @@ class WildTrader:
         floor, room, per1 = self.money(acc, tick, info)
         cur = acc.currency
         cost = (tick.ask - tick.bid) * lots / WILD_LOT * per1
-        next_loss = WILD_STEP * abs(net) / WILD_LOT * per1          # one more step against the new direction
+        next_loss = 2 * WILD_HEDGE_AT_LOSS * per1 / (WILD_LOT * getattr(info, "trade_contract_size", 100))   # room for the next hedge
         if room - cost < next_loss:
-            return (f"до дъното ({floor:.2f} {cur}) остават {room:.2f} {cur}. Хеджът струва {cost:.2f}, а още ${WILD_STEP:.0f} "
-                    f"срещу теб са {next_loss:.2f} {cur}. Това може да изгори сметката.")
+            return (f"до дъното ({floor:.2f} {cur}) остават {room:.2f} {cur}. Хеджът струва {cost:.2f} {cur}, а след него "
+                    f"трябват поне {next_loss:.2f} {cur} място. Това може да изгори сметката.")
         price = tick.ask if side > 0 else tick.bid
         need = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY if side > 0 else mt5.ORDER_TYPE_SELL, SYMBOL, lots, price)
         if need is None:
@@ -1086,7 +1086,7 @@ class WildTrader:
             if self.day[1] <= -MY_DAILY_STOP:
                 return
             need = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY, SYMBOL, WILD_LOT, tick.ask)
-            if room < 2 * WILD_STEP * per1 or need is None or need > acc.margin_free:
+            if room < 5 * WILD_HEDGE_AT_LOSS * per1 / (WILD_LOT * contract) or need is None or need > acc.margin_free:
                 return self.say_once(("low", round(acc.balance, 2)), "🧯 Спрях нови сделки",
                                      f"Капитал {acc.equity:.2f} {acc.currency}, дъно {floor:.2f}. Няма място за нова сделка без "
                                      f"риск да изгори сметката. Промени WILD_RISK_PCT или добави пари в демото.")
@@ -1107,8 +1107,8 @@ class WildTrader:
         if hedges >= WILD_MAX_HEDGES:
             return
         last = max(ts, key=lambda t: (t.time, t.ticket))
-        moved = last.side * (last.open - (tick.bid if last.side > 0 else tick.ask))
-        if moved >= WILD_STEP:
+        last_loss = -last.side * ((tick.bid if last.side > 0 else tick.ask) - last.open) * last.lots * contract
+        if last_loss >= WILD_HEDGE_AT_LOSS:
             n = net_lots(ts)
             side = -1 if n > 0 else 1 if n < 0 else -last.side
             lots = round(2 * abs(n), 2) or WILD_LOT
@@ -1116,7 +1116,7 @@ class WildTrader:
             if why:
                 return self.say_once(("nohedge", tuple(sorted(t.ticket for t in ts))), "🧯 Не хеджирам",
                                      f"{why}\nДържа сделките до +${WILD_TARGET:.0f} или до дъното.")
-            self.open(side, lots, f"🛡 Хедж {hedges + 1} от {WILD_MAX_HEDGES} (демо)", f"Общо сега: ${pnl:+.2f}.")
+            self.open(side, lots, f"🛡 Хедж {hedges + 1} от {WILD_MAX_HEDGES} (демо)", f"Последната сделка е на -${last_loss:.2f}. Общо сега: ${pnl:+.2f}.")
 
 
 def run():
