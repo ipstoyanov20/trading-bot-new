@@ -93,6 +93,10 @@ WILD_TARGET = 5.0           # close everything when all trades together make thi
 WILD_MAX_HEDGES = 10        # more hedges are refused (total lots grow by 0.02 with each one)
 WILD_MAX_LOSS = 150.0       # close everything at this total loss, so one bad basket cannot empty the account
 WILD_PAUSE_SEC = 60         # wait between baskets
+# Account protection, in the account's own money (works for a $50 account)
+WILD_START_BALANCE = float(os.environ.get("WILD_START_BALANCE", "0"))   # 0 = the balance when the bot starts
+WILD_RISK_PCT = 50.0        # never let the account fall below 50% of the start balance: at that point close everything
+WILD_MIN_MARGIN_LEVEL = 300.0   # a hedge is refused if the margin level would drop below 300% (brokers close you near 50%)
 
 BAND_BG = {"UPPER": "горната лента", "MIDDLE": "средната линия", "LOWER": "долната лента"}
 BIAS_BG = {"UP": "по-скоро нагоре", "DOWN": "по-скоро надолу", "NEUTRAL": "неясно"}
@@ -969,6 +973,40 @@ class WildTrader:
         self.baskets = {"won": 0, "lost": 0, "usd": 0.0}
         self.checked, self.problems = 0.0, None
         self.day = [None, 0.0]          # [date, $ closed today]: counted from prices, so it works on USD and cent accounts
+        self.start, self.warned = WILD_START_BALANCE or None, set()
+
+    def say_once(self, key, title, text):
+        if key not in self.warned:
+            self.warned.add(key)
+            self.notify(title, text)
+
+    def money(self, acc, tick, info):
+        """Account money: floor, room above it, and money per $1 of gold for 0.01 lot."""
+        if self.start is None:
+            self.start = acc.balance
+            log.info(f"🎲 Start balance {acc.balance:.2f} {acc.currency}, floor {acc.balance * (1 - WILD_RISK_PCT / 100):.2f}")
+        floor = self.start * (1 - WILD_RISK_PCT / 100)
+        per1 = WILD_LOT * info.trade_tick_value / info.trade_tick_size         # 0.01 lot, $1 of gold, in account money
+        return floor, acc.equity - floor, per1
+
+    def hedge_check(self, acc, tick, info, side, lots, net):
+        """None = the hedge is safe. Otherwise the reason in Bulgarian."""
+        floor, room, per1 = self.money(acc, tick, info)
+        cur = acc.currency
+        cost = (tick.ask - tick.bid) * lots / WILD_LOT * per1
+        next_loss = WILD_STEP * abs(net) / WILD_LOT * per1          # one more step against the new direction
+        if room - cost < next_loss:
+            return (f"до дъното ({floor:.2f} {cur}) остават {room:.2f} {cur}. Хеджът струва {cost:.2f}, а още ${WILD_STEP:.0f} "
+                    f"срещу теб са {next_loss:.2f} {cur}. Това може да изгори сметката.")
+        price = tick.ask if side > 0 else tick.bid
+        need = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY if side > 0 else mt5.ORDER_TYPE_SELL, SYMBOL, lots, price)
+        if need is None:
+            return "MT5 не каза колко маржин трябва, затова не рискувам"
+        level = acc.equity / (acc.margin + need) * 100 if acc.margin + need > 0 else 1e9
+        if need > acc.margin_free or level < WILD_MIN_MARGIN_LEVEL:
+            return (f"хеджът иска {need:.2f} {cur} маржин. Маржин нивото ще падне до {level:.0f}% "
+                    f"(минимум {WILD_MIN_MARGIN_LEVEL:.0f}%), свободни са {acc.margin_free:.2f} {cur}.")
+        return None
 
     def blocked(self):
         """Checks every 30 s why trading is impossible and says it once, then again only when it changes."""
@@ -1031,7 +1069,11 @@ class WildTrader:
         tick = mt5.symbol_info_tick(SYMBOL)
         if tick is None or time.time() - self.last_order < 3:      # let MT5 show the last order first
             return
-        contract = getattr(mt5.symbol_info(SYMBOL), "trade_contract_size", 100) or 100
+        info, acc = mt5.symbol_info(SYMBOL), mt5.account_info()
+        if info is None or acc is None:
+            return
+        contract = getattr(info, "trade_contract_size", 100) or 100
+        floor, room, per1 = self.money(acc, tick, info)
         today = datetime.fromtimestamp(server_ts, timezone.utc).date()
         if self.day[0] != today:
             self.day = [today, 0.0]
@@ -1043,6 +1085,12 @@ class WildTrader:
                 return
             if self.day[1] <= -MY_DAILY_STOP:
                 return
+            need = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY, SYMBOL, WILD_LOT, tick.ask)
+            if room < 2 * WILD_STEP * per1 or need is None or need > acc.margin_free:
+                return self.say_once(("low", round(acc.balance, 2)), "🧯 Спрях нови сделки",
+                                     f"Капитал {acc.equity:.2f} {acc.currency}, дъно {floor:.2f}. Няма място за нова сделка без "
+                                     f"риск да изгори сметката. Промени WILD_RISK_PCT или добави пари в демото.")
+            self.warned = {w for w in self.warned if w[0] != "nohedge"}
             return self.open(self.rnd.choice((1, -1)), WILD_LOT, "🎲 Нова случайна сделка (демо)", "Без стратегия.")
         self.started = True
         ts = [Ticket(p.ticket, 1 if p.type == mt5.POSITION_TYPE_BUY else -1, p.volume, p.price_open, p.profit + p.swap, p.time)
@@ -1053,6 +1101,8 @@ class WildTrader:
             return self.close_all(ps, "✅ Всички сделки са на печалба", pnl)
         if pnl <= -WILD_MAX_LOSS:
             return self.close_all(ps, f"🛑 Загуба ${WILD_MAX_LOSS:.0f}: затворих всичко", pnl)
+        if acc.equity <= floor:
+            return self.close_all(ps, f"🛑 Капиталът стигна дъното {floor:.2f} {acc.currency}: затворих всичко", pnl)
         hedges = count_hedges(ts)
         if hedges >= WILD_MAX_HEDGES:
             return
@@ -1062,6 +1112,10 @@ class WildTrader:
             n = net_lots(ts)
             side = -1 if n > 0 else 1 if n < 0 else -last.side
             lots = round(2 * abs(n), 2) or WILD_LOT
+            why = self.hedge_check(acc, tick, info, side, lots, n or WILD_LOT)
+            if why:
+                return self.say_once(("nohedge", tuple(sorted(t.ticket for t in ts))), "🧯 Не хеджирам",
+                                     f"{why}\nДържа сделките до +${WILD_TARGET:.0f} или до дъното.")
             self.open(side, lots, f"🛡 Хедж {hedges + 1} от {WILD_MAX_HEDGES} (демо)", f"Общо сега: ${pnl:+.2f}.")
 
 
@@ -1090,7 +1144,7 @@ def run():
             log.warning(f"🎲 WILD_TRADE is ON (demo account {acc.login}): random {WILD_LOT} trades and hedges, no strategy.")
             notify("🎲 Случайно търгуване е включено (демо)",
                    f"Първо тестова сделка {WILD_LOT}, после случайни сделки с хеджове до обща печалба ${WILD_TARGET:.0f} "
-                   f"или загуба ${WILD_MAX_LOSS:.0f}.")
+                   f"или загуба ${WILD_MAX_LOSS:.0f}. Защита: капиталът не пада под {100 - WILD_RISK_PCT:.0f}% от началото.")
         else:
             why = "\n".join("• " + x for x in bot_trading_problems()) or "Сметката не е обикновено демо."
             log.error("WILD_TRADE=1, but this is not a plain demo account. Wild trading stays OFF.")
