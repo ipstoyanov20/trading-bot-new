@@ -5,8 +5,8 @@
    gold_ml_trainer.py says 85%+ that take profit is hit before stop loss AND passed that exam on unseen months.
 4) Only with  set WILD_TRADE=1  and only on a DEMO account: opens a 0.01 test trade at start, then random 0.01 trades
    with no strategy, and hedges each one until all its trades together are in profit (or WILD_MAX_LOSS is reached).
-5) Only with  set GRID_TRADE=1  and only on a DEMO account: a doubling grid. Every $1 above the start it buys
-   0.01, 0.02, 0.04...; every $1 below it sells the same way. All closes at +$5 together. The floor and margin checks of
+5) Only with  set GRID_TRADE=1  and only on a DEMO account: a grid. Every $1 above the start it buys 0.01, every $1
+   below it sells 0.01. All closes at +$5 together and a new grid starts at once. The floor and margin checks of
    wild mode stop adding levels before they can blow the account.
 Run:  python crossover_bot_5k.py      (phase 2:  set PHASE=2  first)
 """
@@ -99,8 +99,11 @@ WILD_PAUSE_SEC = 60         # wait between baskets
 # --- Doubling grid (GRID_TRADE=1), DEMO only. Uses the same floor and margin protection as wild mode ---
 GRID_TRADE = os.environ.get("GRID_TRADE") == "1"
 GRID_STEP = 1.0             # $ of gold price between levels
-GRID_LOT = 0.01             # first level; each next level doubles it
-GRID_LEVELS = 12            # at most 12 levels per side (0.01 ... 20.48 lots); the margin check stops much earlier on small accounts
+GRID_LOT = 0.01             # every level is this size
+GRID_DOUBLE = False         # True = 0.01, 0.02, 0.04... like the video (much riskier)
+GRID_LEVELS = 12            # at most 12 levels per side; the margin check stops earlier on small accounts
+GRID_PAUSE_SEC = 0          # a new grid starts right after the last one closes
+GRID_PENDING = 3            # how many BUY STOP and SELL STOP orders are on the chart at once, on each side
 GRID_TARGET = 5.0           # close everything at this total profit ($ as on a USD account)
 # Account protection, in the account's own money (works for a $50 account)
 WILD_START_BALANCE = float(os.environ.get("WILD_START_BALANCE", "0"))   # 0 = the balance when the bot starts
@@ -1129,51 +1132,78 @@ class WildTrader:
 
 
 class GridTrader(WildTrader):
-    """Doubling stop grid like in the video, but the bot sends each level itself after checking the account,
-    instead of leaving pending orders that MT5 would fill even when they can blow the account."""
+    """Stop grid like in the video: real BUY STOP / SELL STOP orders of 0.01 every $1, visible on the gold chart.
+    Only the next GRID_PENDING levels on each side are placed, and each one only after checking that, if all of them
+    filled, the account would stay above the floor and the margin level above WILD_MIN_MARGIN_LEVEL."""
 
     def __init__(self, send=None):
         super().__init__(send)
-        self.center, self.up, self.down, self.frozen = None, 0, 0, False
+        self.center, self.frozen, self.seen = None, False, set()
+
+    def level(self, side, i):
+        return round(self.center + side * GRID_STEP * (i + 0.5), 2)
+
+    def lots(self, i):
+        return round(GRID_LOT * (2 ** i if GRID_DOUBLE else 1), 2)
+
+    def pending(self):
+        os_ = mt5.orders_get(symbol=SYMBOL)
+        return None if os_ is None else [o for o in os_ if o.magic == WILD_MAGIC]
+
+    def remove(self, orders):
+        for o in orders:
+            res, err = send_order({"action": mt5.TRADE_ACTION_REMOVE, "order": o.ticket})
+            if res is None:
+                log.error(f"🎯 Could not delete pending order #{o.ticket}: {err}")
 
     def rebuild(self, ts):
-        """After a restart: find the grid's start and the levels already used from the open trades."""
+        """After a restart: find the grid's start from the open trades."""
         buys, sells = sorted(t.open for t in ts if t.side > 0), sorted((t.open for t in ts if t.side < 0), reverse=True)
-        self.up, self.down = len(buys), len(sells)
-        self.center = buys[0] - GRID_STEP / 2 if buys else sells[0] + GRID_STEP / 2
+        self.center = round(buys[0] - GRID_STEP / 2 if buys else sells[0] + GRID_STEP / 2, 2)
         self.frozen = False
-        log.info(f"🎯 Grid rebuilt: start {self.center:.2f}, {self.up} levels up, {self.down} down")
+        log.info(f"🎯 Grid rebuilt: start {self.center:.2f}, {len(buys)} buys, {len(sells)} sells")
 
     def level_check(self, acc, tick, info, side, lots, net):
+        """lots = everything that could fill on this side (open pending orders + the new one)."""
         floor, room, per1 = self.money(acc, tick, info)
-        conv = per1 / (WILD_LOT * (getattr(info, "trade_contract_size", 100) or 100))   # account money per $ (USD account)
         contract = getattr(info, "trade_contract_size", 100) or 100
+        conv = per1 / (WILD_LOT * contract)                 # account money per $ (as on a USD account)
         cur = acc.currency
         after = abs(net + side * lots)
         cost = (tick.ask - tick.bid) * lots * contract * conv
         next_loss = after * contract * 2 * GRID_STEP * conv           # the price comes back 2 levels against the new total
         if room - cost < next_loss:
-            return (f"до дъното ({floor:.2f} {cur}) остават {room:.2f}. Ново ниво от {lots:.2f} лота и връщане с "
-                    f"${2 * GRID_STEP:.0f} биха стрували {cost + next_loss:.2f} {cur}.")
+            return (f"до дъното ({floor:.2f} {cur}) остават {room:.2f}. Ако се изпълнят всички стопове ({lots:.2f} лота) и "
+                    f"цената се върне с ${2 * GRID_STEP:.0f}, това ще струва {cost + next_loss:.2f} {cur}.")
         need = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY if side > 0 else mt5.ORDER_TYPE_SELL, SYMBOL, lots,
                                      tick.ask if side > 0 else tick.bid)
         if need is None:
             return "MT5 не каза колко маржин трябва, затова не рискувам"
         level = acc.equity / (acc.margin + need) * 100 if acc.margin + need > 0 else 1e9
         if need > acc.margin_free or level < WILD_MIN_MARGIN_LEVEL:
-            return (f"нивото от {lots:.2f} лота иска {need:.2f} {cur} маржин и маржин нивото ще падне до {level:.0f}% "
+            return (f"{lots:.2f} лота искат {need:.2f} {cur} маржин и маржин нивото ще падне до {level:.0f}% "
                     f"(минимум {WILD_MIN_MARGIN_LEVEL:.0f}%).")
         return None
 
-    def finish(self, ps, title, pnl):
+    def finish(self, ps, orders, title, pnl):
+        self.remove(orders)
         self.close_all(ps, title, pnl)
-        self.center, self.up, self.down, self.frozen = None, 0, 0, False
+        if self.next_open > time.time():            # the close worked: start the next grid after GRID_PAUSE_SEC
+            self.next_open = time.time() + GRID_PAUSE_SEC
+        self.center, self.frozen, self.seen = None, False, set()
+
+    def freeze(self, orders, why):
+        self.frozen = True
+        self.remove(orders)
+        acc = mt5.account_info()
+        self.say_once(("gridstop", round(getattr(acc, "balance", 0), 2)), "🧯 Спрях да добавям нива",
+                      f"{why}\nМахнах чакащите стопове. Държа отворените сделки до +${GRID_TARGET:.0f} или до дъното.")
 
     def step(self, server_ts):
         if self.blocked():
             return
-        ps = self.mine()
-        if ps is None:
+        ps, orders = self.mine(), self.pending()
+        if ps is None or orders is None:
             return
         tick, info, acc = mt5.symbol_info_tick(SYMBOL), mt5.symbol_info(SYMBOL), mt5.account_info()
         if tick is None or info is None or acc is None or time.time() - self.last_order < 3:
@@ -1183,46 +1213,81 @@ class GridTrader(WildTrader):
         ts = [Ticket(p.ticket, 1 if p.type == mt5.POSITION_TYPE_BUY else -1, p.volume, p.price_open, 0.0, p.time) for p in ps]
         if ps and self.center is None:
             self.rebuild(ts)
+        if not ps and self.center is None and orders:       # stops left from before a restart: start clean
+            return self.remove(orders)
+        for p in ps:                                        # a stop was filled
+            if p.ticket not in self.seen:
+                self.seen.add(p.ticket)
+                name = "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"
+                log.info(f"🎯 {name} {p.volume:.2f} filled @ {p.price_open:.2f}")
         pnl = sum(t.side * ((tick.bid if t.side > 0 else tick.ask) - t.open) * t.lots * contract for t in ts)
         if ps and pnl >= GRID_TARGET:
-            return self.finish(ps, f"✅ Мрежата е на печалба ({len(ps)} сделки)", pnl)
+            return self.finish(ps, orders, f"✅ Мрежата е на печалба ({len(ps)} сделки)", pnl)
         if ps and (pnl <= -WILD_MAX_LOSS or acc.equity <= floor):
-            return self.finish(ps, "🛑 Мрежата стигна стопа: затворих всичко", pnl)
+            return self.finish(ps, orders, "🛑 Мрежата стигна стопа: затворих всичко", pnl)
         if self.center is None:
             if time.time() < self.next_open or tick.ask - tick.bid > MAX_SPREAD:
                 return
-            self.center, self.up, self.down, self.frozen = (tick.bid + tick.ask) / 2, 0, 0, False
+            why = self.level_check(acc, tick, info, 1, GRID_LOT, 0.0)
+            if why:
+                self.next_open = time.time() + 60
+                return self.say_once(("low", round(acc.balance, 2)), "🧯 Не пускам нова мрежа",
+                                     f"{why}\nНяма място дори за едно ниво. Добави пари в демото или промени WILD_RISK_PCT.")
+            self.center, self.frozen, self.seen = round((tick.bid + tick.ask) / 2, 2), False, set()
             c = self.center
-            return self.notify("🎯 Нова мрежа (демо)",
-                               f"Старт {c:.2f}. BUY 0.01 при {c + GRID_STEP / 2:.2f}, 0.02 при {c + 1.5 * GRID_STEP:.2f}...\n"
-                               f"SELL 0.01 при {c - GRID_STEP / 2:.2f}, 0.02 при {c - 1.5 * GRID_STEP:.2f}...\n"
-                               f"Затварям всичко при +${GRID_TARGET:.0f}. Дъно на сметката: {floor:.2f} {acc.currency}.")
+            self.notify("🎯 Нова мрежа (демо)",
+                        f"Старт {c:.2f}. BUY STOP {GRID_LOT} на {self.level(1, 0):.2f}, {self.level(1, 1):.2f}, {self.level(1, 2):.2f}...\n"
+                        f"SELL STOP {GRID_LOT} на {self.level(-1, 0):.2f}, {self.level(-1, 1):.2f}, {self.level(-1, 2):.2f}...\n"
+                        f"Затварям всичко при +${GRID_TARGET:.0f}. Дъно на сметката: {floor:.2f} {acc.currency}.")
         net = net_lots(ts)
         if self.frozen:
+            if orders:
+                self.remove(orders)
             if ps and abs(net) < 1e-9:      # equal buys and sells: no price can make +$5, so stop the lock now
-                return self.finish(ps, "🔒 Мрежата се заключи (равни BUY и SELL): затворих", pnl)
+                return self.finish(ps, [], "🔒 Мрежата се заключи (равни BUY и SELL): затворих", pnl)
+            if not ps:                      # nothing open: try a new grid in a minute
+                self.center, self.frozen, self.next_open = None, False, time.time() + 60
             return
+        gap = max(getattr(info, "trade_stops_level", 0) or 0, 1) * info.point
         for side in (1, -1):
-            used = self.up if side > 0 else self.down
-            if used >= GRID_LEVELS:
-                continue
-            level = self.center + side * GRID_STEP * (used + 0.5)
-            if (side > 0 and tick.ask >= level) or (side < 0 and tick.bid <= level):
-                lots = round(GRID_LOT * 2 ** used, 2)
-                why = self.level_check(acc, tick, info, side, lots, net)
+            filled = sum(1 for t in ts if t.side == side)
+            mine = [o for o in orders if (o.type == mt5.ORDER_TYPE_BUY_STOP) == (side > 0)]
+            have = {round(o.price_open, 2): o for o in mine}
+            want = [i for i in range(filled, min(filled + GRID_PENDING, GRID_LEVELS))]
+            prices = {self.level(side, i): i for i in want}
+            extra = [o for p_, o in have.items() if p_ not in prices]
+            if extra:
+                self.remove(extra)
+            for price, i in sorted(prices.items(), key=lambda x: side * x[0]):
+                if price in have:
+                    continue
+                now = tick.ask if side > 0 else tick.bid
+                total = sum(o.volume_current for o in mine if round(o.price_open, 2) in prices) + self.lots(i)
+                why = self.level_check(acc, tick, info, side, total, net)
+                if why and i > filled:          # the farther stops do not fit: keep only the nearer ones on the chart
+                    break
                 if why:
-                    self.frozen = True
-                    return self.say_once(("gridstop", self.center), "🧯 Спрях да добавям нива",
-                                         f"{why}\nДържа отворените сделки до +${GRID_TARGET:.0f} или до дъното.")
-                name = "BUY" if side > 0 else "SELL"
-                if self.open(side, lots, f"🎯 {name} {lots:.2f} - ниво {used + 1} (демо)",
-                             f"Общо сега: ${pnl:+.2f}."):
-                    if side > 0:
-                        self.up += 1
-                    else:
-                        self.down += 1
-                return
+                    return self.freeze(orders, why)
+                if side * (price - now) > gap:          # still ahead of the price: a real stop order on the chart
+                    res, err = send_order({"action": mt5.TRADE_ACTION_PENDING, "symbol": SYMBOL, "volume": self.lots(i),
+                                           "type": mt5.ORDER_TYPE_BUY_STOP if side > 0 else mt5.ORDER_TYPE_SELL_STOP,
+                                           "price": price, "magic": WILD_MAGIC, "comment": f"grid {i + 1}",
+                                           "type_time": mt5.ORDER_TIME_GTC})
+                    self.last_order = time.time()
+                    if res is None:
+                        log.error(f"🎯 Stop order at {price:.2f} refused: {err}")
+                        return
+                    mine.append(NS_ORDER(price, self.lots(i)))
+                elif i == filled:                       # the price already jumped past this level: fill it at market now
+                    self.open(side, self.lots(i), f"🎯 {'BUY' if side > 0 else 'SELL'} {self.lots(i):.2f} - ниво {i + 1} (демо)",
+                              f"Цената прескочи стопа. Общо сега: ${pnl:+.2f}.")
+                    return
 
+
+class NS_ORDER:
+    """A just-placed stop order, counted before MT5 lists it."""
+    def __init__(self, price, lots):
+        self.price_open, self.volume_current = price, lots
 
 def run():
     while not mt5.initialize():
@@ -1246,9 +1311,10 @@ def run():
     if GRID_TRADE:
         if is_demo(acc) and not is_prop(acc):
             wild = GridTrader()
-            log.warning(f"🎯 GRID_TRADE is ON (demo account {acc.login}): doubling grid every ${GRID_STEP:.0f}.")
+            log.warning(f"🎯 GRID_TRADE is ON (demo account {acc.login}): grid every ${GRID_STEP:.0f}, {GRID_LOT} per level.")
             notify("🎯 Мрежата е включена (демо)",
-                   f"Нива през ${GRID_STEP:.0f}, лотовете се удвояват от {GRID_LOT}. Затварям при +${GRID_TARGET:.0f}. "
+                   f"Нива през ${GRID_STEP:.0f}, по {GRID_LOT} лот" + (" и се удвояват" if GRID_DOUBLE else "") +
+                   f". Затварям при +${GRID_TARGET:.0f} и веднага пускам нова мрежа. "
                    f"Защита: капиталът не пада под {100 - WILD_RISK_PCT:.0f}% от началото.")
         else:
             log.error("GRID_TRADE=1, but this is not a plain demo account. Grid trading stays OFF.")
