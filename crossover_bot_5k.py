@@ -6,8 +6,8 @@
 4) Only with  set WILD_TRADE=1  and only on a DEMO account: opens a 0.01 test trade at start, then random 0.01 trades
    with no strategy, and hedges each one until all its trades together are in profit (or WILD_MAX_LOSS is reached).
 5) Only with  set GRID_TRADE=1  and only on a DEMO account: a grid. Every $1 above the start it buys 0.01, every $1
-   below it sells 0.01. All closes at +$5 together (or at +$0.50 once both sides have trades), and always when the
-   M5 candle closes. Then a new grid starts at once. The floor and margin checks of
+   below it sells 0.01. Everything closes the first moment all trades together are in profit, and the next grid
+   starts at the start of the next M5 candle. The floor and margin checks of
    wild mode stop adding levels before they can blow the account.
 Run:  python crossover_bot_5k.py      (phase 2:  set PHASE=2  first)
 """
@@ -103,11 +103,10 @@ GRID_STEP = 1.0             # $ of gold price between levels
 GRID_LOT = 0.01             # every level is this size
 GRID_DOUBLE = False         # True = 0.01, 0.02, 0.04... like the video (much riskier)
 GRID_LEVELS = 12            # at most 12 levels per side; the margin check stops earlier on small accounts
-GRID_PAUSE_SEC = 0          # a new grid starts right after the last one closes
-GRID_CANDLE_SEC = 300       # M5: when the candle closes, close everything (profit or loss) and start a new grid
+GRID_CANDLE_SEC = 300       # M5: a new grid starts only at the start of a candle
+GRID_START_WINDOW = 60      # ...in its first 60 seconds; otherwise it waits for the next candle
 GRID_PENDING = 3            # how many BUY STOP and SELL STOP orders are on the chart at once, on each side
-GRID_TARGET = 5.0           # only one side filled: close everything at this total profit ($ as on a USD account)
-GRID_BOTH_SIDES_PROFIT = 0.50   # buys AND sells filled: close everything as soon as the total is at least this much
+GRID_CLOSE_AT = 0.01        # close everything the first moment all trades together are in profit ($ as on a USD account)
 # Account protection, in the account's own money (works for a $50 account)
 WILD_START_BALANCE = float(os.environ.get("WILD_START_BALANCE", "0"))   # 0 = the balance when the bot starts
 WILD_RISK_PCT = 50.0        # never let the account fall below 50% of the start balance: at that point close everything
@@ -1215,19 +1214,19 @@ class GridTrader(WildTrader):
             self.close_all(ps, title, pnl)
         finally:
             self.notify = self.phone
-        if self.baskets != before:
-            self.hour[1 if pnl > 0 else 2] += 1
-            self.hour[3] += pnl
-        if self.next_open > time.time():            # the close worked: start the next grid after GRID_PAUSE_SEC
-            self.next_open = time.time() + GRID_PAUSE_SEC
-        self.center, self.frozen, self.seen, self.bar = None, False, set(), None
+        if self.baskets == before:                  # the close did not happen yet (or failed): keep the grid, try again
+            return
+        self.hour[1 if pnl > 0 else 2] += 1
+        self.hour[3] += pnl
+        self.next_open = 0                          # the next grid waits for a new M5 candle instead
+        self.center, self.frozen, self.seen = None, False, set()     # self.bar stays: that candle is used
 
     def freeze(self, orders, why):
         self.frozen = True
         self.remove(orders)
         acc = mt5.account_info()
         self.say_once(("gridstop", round(getattr(acc, "balance", 0), 2)), "🧯 Спрях да добавям нива",
-                      f"{why}\nМахнах чакащите стопове. Държа отворените сделки до +${GRID_TARGET:.0f} или до дъното.")
+                      f"{why}\nМахнах чакащите стопове. Държа отворените сделки, докато станат на печалба или до дъното.")
 
     def step(self, server_ts):
         if self.blocked():
@@ -1244,7 +1243,7 @@ class GridTrader(WildTrader):
         ts = [Ticket(p.ticket, 1 if p.type == mt5.POSITION_TYPE_BUY else -1, p.volume, p.price_open, 0.0, p.time) for p in ps]
         if ps and self.center is None:
             self.rebuild(ts)
-            self.bar = None                     # a grid from before a restart ends at the next check below
+            self.bar = server_ts - server_ts % GRID_CANDLE_SEC     # no new grid in this candle
         if not ps and self.center is None and orders:       # stops left from before a restart: start clean
             return self.remove(orders)
         for p in ps:                                        # a stop was filled
@@ -1255,19 +1254,15 @@ class GridTrader(WildTrader):
         pnl = sum(t.side * ((tick.bid if t.side > 0 else tick.ask) - t.open) * t.lots * contract for t in ts)
         nb, ns = sum(t.side > 0 for t in ts), sum(t.side < 0 for t in ts)
         bar = server_ts - server_ts % GRID_CANDLE_SEC
-        if self.center is not None and self.bar != bar:         # the candle closed: end this grid
-            if ps:
-                return self.finish(ps, orders, f"⏱ Свещта M{GRID_CANDLE_SEC // 60} затвори ({nb} BUY, {ns} SELL)", pnl)
-            self.remove(orders)
-            self.center, self.frozen, self.seen, self.bar = None, False, set(), None
-            return
-        if ps and pnl >= GRID_TARGET:
+        if ps and pnl >= GRID_CLOSE_AT:                     # the first moment the whole grid is in profit
             return self.finish(ps, orders, f"✅ Мрежата е на печалба ({nb} BUY, {ns} SELL)", pnl)
-        if nb and ns and pnl >= GRID_BOTH_SIDES_PROFIT:     # one side now earns more than the other loses
-            return self.finish(ps, orders, f"✅ Едната страна покри другата ({nb} BUY, {ns} SELL)", pnl)
         if ps and (pnl <= -WILD_MAX_LOSS or acc.equity <= floor):
             return self.finish(ps, orders, "🛑 Мрежата стигна стопа: затворих всичко", pnl)
         if self.center is None:
+            if orders:                                      # a grid closed: its last stops go away at once
+                return self.remove(orders)
+            if bar == self.bar or server_ts - bar > GRID_START_WINDOW:      # wait for the start of a new M5 candle
+                return
             if time.time() < self.next_open or tick.ask - tick.bid > MAX_SPREAD:
                 return
             why = self.level_check(acc, tick, info, 1, GRID_LOT, 0.0)
@@ -1281,8 +1276,8 @@ class GridTrader(WildTrader):
             (self.notify if self.grids == 1 else lambda a, b: log.info(f"{a}: {b.splitlines()[0]}"))("🎯 Нова мрежа (демо)",
                         f"Старт {c:.2f}. BUY STOP {GRID_LOT} на {self.level(1, 0):.2f}, {self.level(1, 1):.2f}, {self.level(1, 2):.2f}...\n"
                         f"SELL STOP {GRID_LOT} на {self.level(-1, 0):.2f}, {self.level(-1, 1):.2f}, {self.level(-1, 2):.2f}...\n"
-                        f"Затварям всичко при +${GRID_TARGET:.0f}, при +${GRID_BOTH_SIDES_PROFIT:.2f}, ако има и BUY, и SELL, "
-                        f"и винаги в края на всяка M{GRID_CANDLE_SEC // 60} свещ. Дъно на сметката: {floor:.2f} {acc.currency}.")
+                        f"Затварям всичко щом общата сума е на печалба. Следващата мрежа е в началото "
+                        f"на следващата M{GRID_CANDLE_SEC // 60} свещ. Дъно на сметката: {floor:.2f} {acc.currency}.")
         net = net_lots(ts)
         if self.frozen:
             if orders:
@@ -1358,7 +1353,7 @@ def run():
             log.warning(f"🎯 GRID_TRADE is ON (demo account {acc.login}): grid every ${GRID_STEP:.0f}, {GRID_LOT} per level.")
             notify("🎯 Мрежата е включена (демо)",
                    f"Нива през ${GRID_STEP:.0f}, по {GRID_LOT} лот" + (" и се удвояват" if GRID_DOUBLE else "") +
-                   f". Затварям при +${GRID_TARGET:.0f} и веднага пускам нова мрежа. "
+                   f". Затварям всичко при първата обща печалба, а новата мрежа е в началото на следващата M5 свещ. "
                    f"Защита: капиталът не пада под {100 - WILD_RISK_PCT:.0f}% от началото.")
         else:
             log.error("GRID_TRADE=1, but this is not a plain demo account. Grid trading stays OFF.")
