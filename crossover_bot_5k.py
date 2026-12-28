@@ -1555,14 +1555,28 @@ def backtest_report(m1, results):
 
 
 def load_m1(days):
+    """M1 candles from MT5. The first answers are often empty while MT5 downloads the history, so it retries."""
     end = datetime.now(timezone.utc) + timedelta(days=1)
-    r = mt5.copy_rates_range(SYMBOL, mt5.TIMEFRAME_M1, end - timedelta(days=days + 1), end)
-    if r is None or len(r) < 10000:
-        r = mt5.copy_rates_from_pos(SYMBOL, mt5.TIMEFRAME_M1, 0, 100000)
-    if r is None or len(r) < 10000:
-        return None
+    start = end - timedelta(days=days + 1)
     info = mt5.symbol_info(SYMBOL)
-    m1 = pd.DataFrame(r)[["time", "open", "high", "low", "close", "spread"]]
+    best = None
+    for attempt in range(1, 11):
+        tries = [("range", lambda: mt5.copy_rates_range(SYMBOL, mt5.TIMEFRAME_M1, start, end))] + \
+                [(f"last {n}", lambda n=n: mt5.copy_rates_from_pos(SYMBOL, mt5.TIMEFRAME_M1, 0, n)) for n in (100000, 50000, 20000)]
+        for name, get in tries:
+            r = get()
+            got = 0 if r is None else len(r)
+            log.info(f"M1 try {attempt} ({name}): {got} candles" + ("" if got else f", MT5 says {mt5.last_error()}"))
+            if got and (best is None or got > len(best)):
+                best = r
+        if best is not None and len(best) >= min(days * 1000, 50000):
+            break
+        time.sleep(3)                       # MT5 is still downloading the history
+    if best is None or len(best) < 2000:
+        return None
+    if len(best) < days * 1000:
+        log.warning(f"Only {len(best)} M1 candles (about {len(best) / 1380:.0f} trading days). The test uses what there is.")
+    m1 = pd.DataFrame(best)[["time", "open", "high", "low", "close", "spread"]]
     m1["spread"] = m1["spread"] * info.point
     return m1
 
@@ -1578,7 +1592,8 @@ def run_backtest(days=90):
     m1 = load_m1(days)
     mt5.shutdown()
     if m1 is None:
-        raise SystemExit("MT5 gave too few M1 candles. In MT5: Tools > Options > Charts > Max bars in chart = Unlimited, then try again.")
+        raise SystemExit(f"MT5 gave no {SYMBOL} M1 history. In MT5: 1) Tools > Options > Charts > Max bars in chart = Unlimited, "
+                         f"2) open a {SYMBOL} M1 chart and press Home a few times so MT5 downloads older candles, 3) run this again.")
     trend = trend_series(m1)
     results = {}
     for name, cfg in GRID_VARIANTS.items():
