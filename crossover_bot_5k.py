@@ -5,9 +5,11 @@
    gold_ml_trainer.py says 85%+ that take profit is hit before stop loss AND passed that exam on unseen months.
 4) Only with  set WILD_TRADE=1  and only on a DEMO account: opens a 0.01 test trade at start, then random 0.01 trades
    with no strategy, and hedges each one until all its trades together are in profit (or WILD_MAX_LOSS is reached).
-5) Only with  set GRID_TRADE=1  and only on a DEMO account: a grid. In the last minute of each M5 candle it
-   places BUY STOP 0.01 every $0.50 above the price and SELL STOP 0.01 every $0.50 below. Everything closes at the first
-   total profit, or at -$10 for that grid. Stops that did not fill are deleted when the candle closes. The floor and margin checks of
+5) Only with  set GRID_TRADE=1  and only on a DEMO account: a grid. In the last minute of each M5 candle, and only
+   when M15 and H1 trend the same way, it places BUY STOP 0.01 every $1 above the price (uptrend) or SELL STOP 0.01 every
+   $1 below (downtrend). Closes at +$10, or keeps at least +$2 once it was +$5, or at -$10. Unfilled stops go at candle
+   close. GRID_TREND_ONLY = False gives the old two-sided grid.
+   python crossover_bot_5k.py --backtest [days]  replays the grid versions on real M1 history from MT5. The floor and margin checks of
    wild mode stop adding levels before they can blow the account.
 Run:  python crossover_bot_5k.py      (phase 2:  set PHASE=2  first)
 """
@@ -16,7 +18,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sys
 import MetaTrader5 as mt5
+import numpy as np
 import pandas as pd
 import requests
 
@@ -99,7 +103,8 @@ WILD_MAX_LOSS = 150.0       # close everything at this total loss, so one bad ba
 WILD_PAUSE_SEC = 60         # wait between baskets
 # --- Doubling grid (GRID_TRADE=1), DEMO only. Uses the same floor and margin protection as wild mode ---
 GRID_TRADE = os.environ.get("GRID_TRADE") == "1"
-GRID_STEP = 0.50            # $ of gold price between levels
+GRID_TREND_ONLY = True      # only BUY STOPs when M15 and H1 trend up, only SELL STOPs when both trend down, else no grid
+GRID_STEP = 1.0             # $ of gold price between levels (3-4 times the spread)
 GRID_LOT = 0.01             # every level is this size
 GRID_DOUBLE = False         # True = 0.01, 0.02, 0.04... like the video (much riskier)
 GRID_LEVELS = 12            # at most 12 levels per side; the margin check stops earlier on small accounts
@@ -107,7 +112,10 @@ GRID_CANDLE_SEC = 300       # M5 candles
 GRID_OPEN_LEFT_SEC = 60     # the stop orders go on the chart only in the last 60 seconds of the candle;
                             # when the candle closes, stops that did not fill are deleted
 GRID_PENDING = 3            # how many BUY STOP and SELL STOP orders are on the chart at once, on each side
-GRID_CLOSE_AT = 0.01        # close everything the first moment all trades together are in profit ($ as on a USD account)
+GRID_CLOSE_AT = 0.01        # two-sided grid (GRID_TREND_ONLY = False): close at the first total profit ($ as on a USD account)
+GRID_TARGET = 10.0          # trend grid: close everything at +$10 (as big as the $10 limit)...
+GRID_TRAIL_START = 5.0      # ...or, once the grid was +$5 or more,
+GRID_TRAIL_GAP = 3.0        # when it falls $3 below its best (locks at least +$2)
 GRID_MAX_LOSS = 10.0        # one grid may lose at most $10: levels that could go past it are not placed, and at -$10 all closes
 # Account protection, in the account's own money (works for a $50 account)
 WILD_START_BALANCE = float(os.environ.get("WILD_START_BALANCE", "0"))   # 0 = the balance when the bot starts
@@ -1135,6 +1143,15 @@ class WildTrader:
             self.open(side, lots, f"🛡 Хедж {hedges + 1} от {WILD_MAX_HEDGES} (демо)", f"Последната сделка е на -${last_loss:.2f}. Общо сега: ${pnl:+.2f}.")
 
 
+def grid_direction():
+    """+1 when M15 and H1 both trend up, -1 when both trend down, 0 otherwise (or no data)."""
+    m15, h1 = rates(mt5.TIMEFRAME_M15), rates(mt5.TIMEFRAME_H1)
+    if m15.empty or h1.empty:
+        return 0
+    a, b = trend_of(m15), trend_of(h1)
+    return a if a == b else 0
+
+
 class GridTrader(WildTrader):
     """Stop grid like in the video: real BUY STOP / SELL STOP orders of 0.01 every $1, visible on the gold chart.
     Only the next GRID_PENDING levels on each side are placed, and each one only after checking that, if all of them
@@ -1143,6 +1160,7 @@ class GridTrader(WildTrader):
     def __init__(self, send=None):
         super().__init__(send)
         self.center, self.frozen, self.seen = None, False, set()
+        self.dir, self.peak = 0, -1e9
         self.bar, self.grids = None, 0          # the M5 candle this grid belongs to; how many grids so far
         self.phone = self.notify
         self.hour = [time.time(), 0, 0, 0.0]    # summary: [since, won, lost, $]
@@ -1243,8 +1261,9 @@ class GridTrader(WildTrader):
         if ps is None or orders is None:
             return
         tick, info, acc = mt5.symbol_info_tick(SYMBOL), mt5.symbol_info(SYMBOL), mt5.account_info()
-        if tick is None or info is None or acc is None or time.time() - self.last_order < 3:
+        if tick is None or info is None or acc is None:
             return
+        busy = time.time() - self.last_order < 3        # wait for MT5 to show the last order, but keep checking the closes
         contract = getattr(info, "trade_contract_size", 100) or 100
         floor, room, per1 = self.money(acc, tick, info)
         ts = [Ticket(p.ticket, 1 if p.type == mt5.POSITION_TYPE_BUY else -1, p.volume, p.price_open, 0.0, p.time) for p in ps]
@@ -1261,12 +1280,20 @@ class GridTrader(WildTrader):
         pnl = sum(t.side * ((tick.bid if t.side > 0 else tick.ask) - t.open) * t.lots * contract for t in ts)
         nb, ns = sum(t.side > 0 for t in ts), sum(t.side < 0 for t in ts)
         bar = server_ts - server_ts % GRID_CANDLE_SEC
-        if ps and pnl >= GRID_CLOSE_AT:                     # the first profit of the whole grid
+        if ps:
+            self.peak = max(self.peak, pnl)
+        if ps and not GRID_TREND_ONLY and pnl >= GRID_CLOSE_AT:     # two-sided grid: the first profit
             return self.finish(ps, orders, f"✅ Мрежата е на печалба ({nb} BUY, {ns} SELL)", pnl)
+        if ps and GRID_TREND_ONLY and pnl >= GRID_TARGET:
+            return self.finish(ps, orders, f"✅ Мрежата стигна +${GRID_TARGET:.0f} ({nb} BUY, {ns} SELL)", pnl)
+        if ps and GRID_TREND_ONLY and self.peak >= GRID_TRAIL_START and pnl <= self.peak - GRID_TRAIL_GAP:
+            return self.finish(ps, orders, f"🔐 Пазя печалбата (най-много беше ${self.peak:+.2f})", pnl)
         if ps and pnl <= -GRID_MAX_LOSS:
             return self.finish(ps, orders, f"🛑 Мрежата стигна -${GRID_MAX_LOSS:.0f}: затворих всичко", pnl)
         if ps and (pnl <= -WILD_MAX_LOSS or acc.equity <= floor):
             return self.finish(ps, orders, "🛑 Мрежата стигна стопа: затворих всичко", pnl)
+        if busy:
+            return
         if self.center is None:
             if orders:                                      # a grid closed: its last stops go away at once
                 return self.remove(orders)
@@ -1274,23 +1301,39 @@ class GridTrader(WildTrader):
                 return
             if time.time() < self.next_open or tick.ask - tick.bid > MAX_SPREAD:
                 return
-            why = self.level_check(acc, tick, info, 1, GRID_LOT, 0.0)
+            if GRID_TREND_ONLY:
+                d = grid_direction()
+                if d == 0:
+                    self.bar = bar          # no clear trend: skip this candle
+                    return log.info("🎯 No common M15/H1 trend: no grid on this candle")
+                if near_news(datetime.now(timezone.utc)) != []:
+                    self.bar = bar
+                    return log.info("🎯 Important news is near (or the calendar did not load): no grid on this candle")
+            else:
+                d = 0
+            why = self.level_check(acc, tick, info, d or 1, GRID_LOT, 0.0)
             if why:
                 self.next_open = time.time() + 60
                 return self.say_once(("low", round(acc.balance, 2)), "🧯 Не пускам нова мрежа",
                                      f"{why}\nНяма място дори за едно ниво. Добави пари в демото или промени WILD_RISK_PCT.")
             self.center, self.frozen, self.seen, self.bar = round((tick.bid + tick.ask) / 2, 2), False, set(), bar
+            self.dir, self.peak = d, -1e9
             self.grids += 1
             c = self.center
             (self.notify if self.grids == 1 else lambda a, b: log.info(f"{a}: {b.splitlines()[0]}"))("🎯 Нова мрежа (демо)",
-                        f"Старт {c:.2f}. BUY STOP {GRID_LOT} на {self.level(1, 0):.2f}, {self.level(1, 1):.2f}, {self.level(1, 2):.2f}...\n"
-                        f"SELL STOP {GRID_LOT} на {self.level(-1, 0):.2f}, {self.level(-1, 1):.2f}, {self.level(-1, 2):.2f}...\n"
-                        f"Затварям всичко при първата обща печалба или при -${GRID_MAX_LOSS:.0f}. Стоповете са само в последната минута "
-                        f"на M{GRID_CANDLE_SEC // 60} свещта. Дъно на сметката: {floor:.2f} {acc.currency}.")
+                        (f"Тренд {'нагоре: само BUY STOP' if d > 0 else 'надолу: само SELL STOP'} {GRID_LOT} през ${GRID_STEP:.2f} "
+                         f"от {c:.2f}. Затварям при +${GRID_TARGET:.0f}, пазя печалбата след +${GRID_TRAIL_START:.0f}, стоп -${GRID_MAX_LOSS:.0f}."
+                         if d else
+                         f"Старт {c:.2f}. BUY STOP {GRID_LOT} на {self.level(1, 0):.2f}, {self.level(1, 1):.2f}...\n"
+                         f"SELL STOP {GRID_LOT} на {self.level(-1, 0):.2f}, {self.level(-1, 1):.2f}...\n"
+                         f"Затварям при първата обща печалба или при -${GRID_MAX_LOSS:.0f}.") +
+                        f"\nСтоповете са само в последната минута на M{GRID_CANDLE_SEC // 60} свещта. Дъно на сметката: {floor:.2f} {acc.currency}.")
         net = net_lots(ts)
         if bar != self.bar:                     # the grid's candle closed: delete the stops, keep the trades to profit or -$10
             if orders:
                 self.remove(orders)
+            if ps and abs(net) < 1e-9:          # equal buys and sells and no more stops: no price can change the total
+                return self.finish(ps, [], "🔒 Мрежата се заключи (равни BUY и SELL): затворих", pnl)
             if not ps:
                 self.center, self.frozen, self.seen = None, False, set()
             return
@@ -1303,7 +1346,7 @@ class GridTrader(WildTrader):
                 self.center, self.frozen, self.next_open = None, False, time.time() + 60
             return
         gap = max(getattr(info, "trade_stops_level", 0) or 0, 1) * info.point
-        for side in (1, -1):
+        for side in ((self.dir,) if self.dir else (1, -1)):
             filled = sum(1 for t in ts if t.side == side)
             mine = [o for o in orders if (o.type == mt5.ORDER_TYPE_BUY_STOP) == (side > 0)]
             have = {round(o.price_open, 2): o for o in mine}
@@ -1342,6 +1385,213 @@ class NS_ORDER:
     """A just-placed stop order, counted before MT5 lists it."""
     def __init__(self, price, lots):
         self.price_open, self.volume_current = price, lots
+
+# ==================== GRID BACKTEST ====================
+GRID_VARIANTS = {
+    "Твоята мрежа: двете страни, $0.50, първа печалба": dict(trend=False, step=0.5, target=0.01, trail_start=0, trail_gap=0, open_left=60),
+    "Тренд, $1, +$10, последната минута": dict(trend=True, step=1.0, target=10.0, trail_start=5.0, trail_gap=3.0, open_left=60),
+    "Тренд, $1, +$10, цялата свещ": dict(trend=True, step=1.0, target=10.0, trail_start=5.0, trail_gap=3.0, open_left=300),
+    "Тренд, $1.50, +$10, цялата свещ": dict(trend=True, step=1.5, target=10.0, trail_start=5.0, trail_gap=3.0, open_left=300),
+}
+
+
+def trend_series(m1):
+    """+1 / -1 / 0 for every M1 bar: M15 and H1 trend (EMA20 vs EMA50 on CLOSED candles) agree, as trend_of() does live."""
+    t = pd.to_datetime(m1["time"], unit="s")
+    close = pd.Series(m1["close"].to_numpy(), index=t)
+    out = None
+    for rule in ("15min", "1h"):
+        c = close.resample(rule, label="left", closed="left").last().dropna()
+        f, s = c.ewm(span=20, adjust=False).mean(), c.ewm(span=50, adjust=False).mean()
+        tr = ((f > s) & (c > f)).astype(int) - ((f < s) & (c < f)).astype(int)
+        tr[: 50] = 0
+        # a candle is known only after it closes: shift by one candle
+        tr = tr.shift(1).fillna(0)
+        v = tr.reindex(t, method="ffill").fillna(0).to_numpy()
+        out = v if out is None else np.where(out == v, out, 0)
+    return out.astype(int)
+
+
+def grid_backtest(m1, cfg, max_loss=GRID_MAX_LOSS, levels=GRID_LEVELS, pending=GRID_PENDING, trend=None):
+    """Replays the grid on M1 candles (bid prices, spread in $). Inside each candle the price goes
+    open -> low -> high -> close (or open -> high -> low -> close for a falling candle). Stops fill exactly at their
+    price, a gap at the candle open fills at the open. Money is in $ as on a USD account (0.01 lot = $1 per $1).
+    Returns a list of finished grids: dict(start, end, pnl, fills, why)."""
+    step, target = cfg["step"], cfg["target"]
+    tr_start, tr_gap, open_left = cfg["trail_start"], cfg["trail_gap"], cfg["open_left"]
+    if cfg["trend"] and trend is None:
+        trend = trend_series(m1)
+    T = m1["time"].to_numpy(np.int64)
+    O, H, L, C = (m1[k].to_numpy(float) for k in ("open", "high", "low", "close"))
+    SP = m1["spread"].to_numpy(float)
+    done, g, last_bar = [], None, None
+
+    def pnl(b, s):
+        return g["net"] * b + g["const"] - g["nS"] * s
+
+    def finish(t, value, why):
+        nonlocal g
+        done.append(dict(start=g["t0"], end=int(t), pnl=float(value), fills=g["nB"] + g["nS"], why=why))
+        g = None
+
+    def refill(b, s):
+        """Which stops are on the chart: the next `pending` levels per side that fit the $ limit (like level_check)."""
+        g["pend"] = {1: [], -1: []}
+        if not g["active"] or g["frozen"]:
+            return
+        p_now = pnl(b, s) if g["nB"] + g["nS"] else 0.0
+        for side in ((g["dir"],) if g["dir"] else (1, -1)):
+            filled = g["nB"] if side > 0 else g["nS"]
+            total = 0
+            for i in range(filled, min(filled + pending, levels)):
+                total += 1
+                after = abs(g["net"] + side * total)
+                if max_loss + p_now - s * total < after * 2 * step:
+                    if i == filled:
+                        g["frozen"] = True
+                        g["pend"] = {1: [], -1: []}
+                        return
+                    break
+                g["pend"][side].append(round(g["center"] + side * step * (i + 0.5), 2))
+
+    def fill(side, price, s):
+        if side > 0:
+            g["nB"] += 1; g["net"] += 1; g["const"] -= price
+        else:
+            g["nS"] += 1; g["net"] -= 1; g["const"] += price
+        g["pend"][side].pop(0)
+
+    def walk(t, b0, b1, s, gap=False):
+        """Move the bid from b0 to b1; handle fills and closes in the order they happen."""
+        cur = b0
+        d = 1 if b1 > b0 else -1 if b1 < b0 else 0
+        while g is not None:
+            have = g["nB"] + g["nS"] > 0
+            if have:                                    # closes at the current price first
+                v = pnl(cur, s)
+                g["peak"] = max(g["peak"], v)
+                if v >= target - 1e-9:
+                    return finish(t, v if gap else max(v, target), "target")
+                if v <= -max_loss + 1e-9:
+                    return finish(t, v if gap else -max_loss, "stop")
+                if tr_start and g["peak"] >= tr_start and v <= g["peak"] - tr_gap + 1e-9:
+                    return finish(t, v if gap else g["peak"] - tr_gap, "trail")
+                if g["net"] == 0 and (g["frozen"] or not g["active"]):     # equal buys and sells, nothing more coming
+                    return finish(t, v, "lock")
+            if d == 0:
+                return
+            ev = []                                     # (price, kind, side)
+            if d > 0 and g["pend"][1] and g["pend"][1][0] - s >= cur - 1e-9:
+                ev.append((g["pend"][1][0] - s, "fill", 1))
+            if d < 0 and g["pend"][-1] and g["pend"][-1][0] <= cur + 1e-9:
+                ev.append((g["pend"][-1][0], "fill", -1))
+            if have and g["net"]:
+                k = g["net"]
+                for want in ((target,) if k * d > 0 else (-max_loss,) + ((g["peak"] - tr_gap,) if tr_start and g["peak"] >= tr_start else ())):
+                    p = (want - g["const"] + g["nS"] * s) / k
+                    if (p - cur) * d >= -1e-9:
+                        ev.append((p, "close", 0))
+            ev = [e for e in ev if (e[0] - b1) * d <= 1e-9]
+            if not ev:
+                if have:
+                    g["peak"] = max(g["peak"], pnl(b1, s))
+                return
+            p, kind, side = min(ev, key=lambda e: (e[0] - cur) * d)
+            if gap:
+                p = b1
+            if kind == "fill":
+                fill(side, (p + s) if side > 0 else p, s)
+                refill(p, s)
+            cur = p if not gap else b1
+            if gap and kind == "close":
+                continue
+
+    prev_c = None
+    for k in range(len(T)):
+        t, s = T[k], SP[k]
+        bar = t - t % GRID_CANDLE_SEC
+        if g is not None and bar != g["bar"] and g["active"]:
+            g["active"] = False
+            g["pend"] = {1: [], -1: []}
+            if g["nB"] + g["nS"] == 0:
+                g = None
+        if g is not None and prev_c is not None and O[k] != prev_c:
+            walk(t, prev_c, O[k], s, gap=True)
+        if g is None and bar != last_bar and t - bar >= GRID_CANDLE_SEC - open_left and s <= MAX_SPREAD:
+            d = int(trend[k]) if cfg["trend"] else 0
+            last_bar = bar
+            if not cfg["trend"] or d:
+                g = dict(t0=int(t), bar=bar, center=round(O[k] + s / 2, 2), dir=d, nB=0, nS=0, net=0, const=0.0,
+                         peak=-1e9, active=True, frozen=False, pend={1: [], -1: []})
+                refill(O[k], s)
+        if g is not None:
+            pts = (O[k], L[k], H[k], C[k]) if C[k] >= O[k] else (O[k], H[k], L[k], C[k])
+            for a, b in zip(pts, pts[1:]):
+                if g is None:
+                    break
+                walk(t, a, b, s)
+        prev_c = C[k]
+    return done
+
+
+def backtest_report(m1, results):
+    """Plain table in Bulgarian, one block per variant."""
+    days = (m1["time"].iloc[-1] - m1["time"].iloc[0]) / 86400
+    L = [f"Бектест на мрежата: {SYMBOL} M1, {len(m1)} свещи, {days:.0f} дни "
+         f"({pd.to_datetime(m1['time'].iloc[0], unit='s'):%Y-%m-%d} до {pd.to_datetime(m1['time'].iloc[-1], unit='s'):%Y-%m-%d})",
+         f"Сделки по 0.01, лимит -${GRID_MAX_LOSS:.0f} на мрежа. $ като при USD сметка. Без новини, без комисиона.", ""]
+    for name, grids in results.items():
+        p = np.array([x["pnl"] for x in grids]) if grids else np.zeros(0)
+        eq = np.cumsum(p) if len(p) else np.zeros(1)
+        dd = float((np.maximum.accumulate(np.r_[0, eq]) - np.r_[0, eq]).max())
+        wins, losses = p[p > 0], p[p <= 0]
+        L += [f"■ {name}",
+              f"  мрежи: {len(p)} | печеливши: {100 * len(wins) / max(len(p), 1):.0f}% | "
+              f"средна печалба ${wins.mean() if len(wins) else 0:.2f} | средна загуба ${losses.mean() if len(losses) else 0:.2f}",
+              f"  ОБЩО: ${p.sum():+.2f} (${p.sum() / max(days, 1) * 30:+.2f} на месец) | най-голям спад: ${dd:.2f}", ""]
+    best = max(results, key=lambda n: sum(x["pnl"] for x in results[n]))
+    L.append(f"Най-добър тук: {best}. Миналото не е гаранция за бъдещето.")
+    return "\n".join(L)
+
+
+def load_m1(days):
+    end = datetime.now(timezone.utc) + timedelta(days=1)
+    r = mt5.copy_rates_range(SYMBOL, mt5.TIMEFRAME_M1, end - timedelta(days=days + 1), end)
+    if r is None or len(r) < 10000:
+        r = mt5.copy_rates_from_pos(SYMBOL, mt5.TIMEFRAME_M1, 0, 100000)
+    if r is None or len(r) < 10000:
+        return None
+    info = mt5.symbol_info(SYMBOL)
+    m1 = pd.DataFrame(r)[["time", "open", "high", "low", "close", "spread"]]
+    m1["spread"] = m1["spread"] * info.point
+    return m1
+
+
+def run_backtest(days=90):
+    while not mt5.initialize():
+        log.error(f"MT5 init failed: {mt5.last_error()}. Retrying in 10s...")
+        time.sleep(10)
+    mt5.symbol_select(SYMBOL, True)
+    if resolve_symbol() is None:
+        raise SystemExit("No gold symbol found. Set BOT_SYMBOL to the name in Market Watch.")
+    log.info(f"Downloading {days} days of {SYMBOL} M1 candles...")
+    m1 = load_m1(days)
+    mt5.shutdown()
+    if m1 is None:
+        raise SystemExit("MT5 gave too few M1 candles. In MT5: Tools > Options > Charts > Max bars in chart = Unlimited, then try again.")
+    trend = trend_series(m1)
+    results = {}
+    for name, cfg in GRID_VARIANTS.items():
+        b = time.time()
+        results[name] = grid_backtest(m1, cfg, trend=trend)
+        log.info(f"{name}: {len(results[name])} grids in {time.time() - b:.0f}s")
+    text = backtest_report(m1, results)
+    out = Path(__file__).resolve().parent / "ml_data" / "grid_backtest.txt"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text(text, encoding="utf8")
+    print("\n" + text + f"\n\nЗаписано в {out}")
+    notify("📈 Бектестът на мрежата е готов", text[-1500:])
+
 
 def run():
     while not mt5.initialize():
@@ -1437,4 +1687,8 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    if "--backtest" in sys.argv:
+        rest = [a for a in sys.argv[sys.argv.index("--backtest") + 1:] if a.isdigit()]
+        run_backtest(int(rest[0]) if rest else 90)
+    else:
+        run()
