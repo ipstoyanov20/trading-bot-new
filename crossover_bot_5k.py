@@ -6,7 +6,8 @@
 4) Only with  set WILD_TRADE=1  and only on a DEMO account: opens a 0.01 test trade at start, then random 0.01 trades
    with no strategy, and hedges each one until all its trades together are in profit (or WILD_MAX_LOSS is reached).
 5) Only with  set GRID_TRADE=1  and only on a DEMO account: a grid. Every $1 above the start it buys 0.01, every $1
-   below it sells 0.01. All closes at +$5 together (or at +$0.50 once both sides have trades) and a new grid starts at once. The floor and margin checks of
+   below it sells 0.01. All closes at +$5 together (or at +$0.50 once both sides have trades), and always when the
+   M5 candle closes. Then a new grid starts at once. The floor and margin checks of
    wild mode stop adding levels before they can blow the account.
 Run:  python crossover_bot_5k.py      (phase 2:  set PHASE=2  first)
 """
@@ -103,6 +104,7 @@ GRID_LOT = 0.01             # every level is this size
 GRID_DOUBLE = False         # True = 0.01, 0.02, 0.04... like the video (much riskier)
 GRID_LEVELS = 12            # at most 12 levels per side; the margin check stops earlier on small accounts
 GRID_PAUSE_SEC = 0          # a new grid starts right after the last one closes
+GRID_CANDLE_SEC = 300       # M5: when the candle closes, close everything (profit or loss) and start a new grid
 GRID_PENDING = 3            # how many BUY STOP and SELL STOP orders are on the chart at once, on each side
 GRID_TARGET = 5.0           # only one side filled: close everything at this total profit ($ as on a USD account)
 GRID_BOTH_SIDES_PROFIT = 0.50   # buys AND sells filled: close everything as soon as the total is at least this much
@@ -1140,6 +1142,25 @@ class GridTrader(WildTrader):
     def __init__(self, send=None):
         super().__init__(send)
         self.center, self.frozen, self.seen = None, False, set()
+        self.bar, self.grids = None, 0          # the M5 candle this grid belongs to; how many grids so far
+        self.phone = self.notify
+        self.hour = [time.time(), 0, 0, 0.0]    # summary: [since, won, lost, $]
+
+    def quiet(self, title, text):
+        """Grid closes happen many times an hour: they go to the CMD window. Problems still go to the phone."""
+        log.info(f"{title} | {text.splitlines()[0]}")
+        if title.startswith(("⚠️", "⛔", "🧯", "🛑")):
+            self.phone(title, text)
+
+    def summary(self):
+        since, won, lost, usd = self.hour
+        if time.time() - since >= 3600:
+            b = self.baskets
+            if won or lost:
+                self.phone("📊 Мрежата за последния час",
+                           f"{won + lost} сесии: {won} на печалба, {lost} на загуба, ${usd:+.2f}\n"
+                           f"Общо от старта: {b['won']} / {b['lost']}, ${b['usd']:+.2f}")
+            self.hour = [time.time(), 0, 0, 0.0]
 
     def level(self, side, i):
         return round(self.center + side * GRID_STEP * (i + 0.5), 2)
@@ -1188,10 +1209,18 @@ class GridTrader(WildTrader):
 
     def finish(self, ps, orders, title, pnl):
         self.remove(orders)
-        self.close_all(ps, title, pnl)
+        before = dict(self.baskets)
+        self.notify = self.quiet
+        try:
+            self.close_all(ps, title, pnl)
+        finally:
+            self.notify = self.phone
+        if self.baskets != before:
+            self.hour[1 if pnl > 0 else 2] += 1
+            self.hour[3] += pnl
         if self.next_open > time.time():            # the close worked: start the next grid after GRID_PAUSE_SEC
             self.next_open = time.time() + GRID_PAUSE_SEC
-        self.center, self.frozen, self.seen = None, False, set()
+        self.center, self.frozen, self.seen, self.bar = None, False, set(), None
 
     def freeze(self, orders, why):
         self.frozen = True
@@ -1203,6 +1232,7 @@ class GridTrader(WildTrader):
     def step(self, server_ts):
         if self.blocked():
             return
+        self.summary()
         ps, orders = self.mine(), self.pending()
         if ps is None or orders is None:
             return
@@ -1214,6 +1244,7 @@ class GridTrader(WildTrader):
         ts = [Ticket(p.ticket, 1 if p.type == mt5.POSITION_TYPE_BUY else -1, p.volume, p.price_open, 0.0, p.time) for p in ps]
         if ps and self.center is None:
             self.rebuild(ts)
+            self.bar = None                     # a grid from before a restart ends at the next check below
         if not ps and self.center is None and orders:       # stops left from before a restart: start clean
             return self.remove(orders)
         for p in ps:                                        # a stop was filled
@@ -1223,6 +1254,13 @@ class GridTrader(WildTrader):
                 log.info(f"🎯 {name} {p.volume:.2f} filled @ {p.price_open:.2f}")
         pnl = sum(t.side * ((tick.bid if t.side > 0 else tick.ask) - t.open) * t.lots * contract for t in ts)
         nb, ns = sum(t.side > 0 for t in ts), sum(t.side < 0 for t in ts)
+        bar = server_ts - server_ts % GRID_CANDLE_SEC
+        if self.center is not None and self.bar != bar:         # the candle closed: end this grid
+            if ps:
+                return self.finish(ps, orders, f"⏱ Свещта M{GRID_CANDLE_SEC // 60} затвори ({nb} BUY, {ns} SELL)", pnl)
+            self.remove(orders)
+            self.center, self.frozen, self.seen, self.bar = None, False, set(), None
+            return
         if ps and pnl >= GRID_TARGET:
             return self.finish(ps, orders, f"✅ Мрежата е на печалба ({nb} BUY, {ns} SELL)", pnl)
         if nb and ns and pnl >= GRID_BOTH_SIDES_PROFIT:     # one side now earns more than the other loses
@@ -1237,12 +1275,14 @@ class GridTrader(WildTrader):
                 self.next_open = time.time() + 60
                 return self.say_once(("low", round(acc.balance, 2)), "🧯 Не пускам нова мрежа",
                                      f"{why}\nНяма място дори за едно ниво. Добави пари в демото или промени WILD_RISK_PCT.")
-            self.center, self.frozen, self.seen = round((tick.bid + tick.ask) / 2, 2), False, set()
+            self.center, self.frozen, self.seen, self.bar = round((tick.bid + tick.ask) / 2, 2), False, set(), bar
+            self.grids += 1
             c = self.center
-            self.notify("🎯 Нова мрежа (демо)",
+            (self.notify if self.grids == 1 else lambda a, b: log.info(f"{a}: {b.splitlines()[0]}"))("🎯 Нова мрежа (демо)",
                         f"Старт {c:.2f}. BUY STOP {GRID_LOT} на {self.level(1, 0):.2f}, {self.level(1, 1):.2f}, {self.level(1, 2):.2f}...\n"
                         f"SELL STOP {GRID_LOT} на {self.level(-1, 0):.2f}, {self.level(-1, 1):.2f}, {self.level(-1, 2):.2f}...\n"
-                        f"Затварям всичко при +${GRID_TARGET:.0f}, или при +${GRID_BOTH_SIDES_PROFIT:.2f}, ако има и BUY, и SELL. Дъно на сметката: {floor:.2f} {acc.currency}.")
+                        f"Затварям всичко при +${GRID_TARGET:.0f}, при +${GRID_BOTH_SIDES_PROFIT:.2f}, ако има и BUY, и SELL, "
+                        f"и винаги в края на всяка M{GRID_CANDLE_SEC // 60} свещ. Дъно на сметката: {floor:.2f} {acc.currency}.")
         net = net_lots(ts)
         if self.frozen:
             if orders:
