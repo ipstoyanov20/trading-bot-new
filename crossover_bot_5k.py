@@ -5,6 +5,9 @@
    gold_ml_trainer.py says 85%+ that take profit is hit before stop loss AND passed that exam on unseen months.
 4) Only with  set WILD_TRADE=1  and only on a DEMO account: opens a 0.01 test trade at start, then random 0.01 trades
    with no strategy, and hedges each one until all its trades together are in profit (or WILD_MAX_LOSS is reached).
+5) Only with  set GRID_TRADE=1  and only on a DEMO account: a doubling grid. Every $1 above the start it buys
+   0.01, 0.02, 0.04...; every $1 below it sells the same way. All closes at +$5 together. The floor and margin checks of
+   wild mode stop adding levels before they can blow the account.
 Run:  python crossover_bot_5k.py      (phase 2:  set PHASE=2  first)
 """
 import os, json, time, logging, random, subprocess, threading
@@ -93,6 +96,12 @@ WILD_TARGET = 5.0           # close everything when all trades together make thi
 WILD_MAX_HEDGES = 10        # more hedges are refused (total lots grow by 0.02 with each one)
 WILD_MAX_LOSS = 150.0       # close everything at this total loss, so one bad basket cannot empty the account
 WILD_PAUSE_SEC = 60         # wait between baskets
+# --- Doubling grid (GRID_TRADE=1), DEMO only. Uses the same floor and margin protection as wild mode ---
+GRID_TRADE = os.environ.get("GRID_TRADE") == "1"
+GRID_STEP = 1.0             # $ of gold price between levels
+GRID_LOT = 0.01             # first level; each next level doubles it
+GRID_LEVELS = 12            # at most 12 levels per side (0.01 ... 20.48 lots); the margin check stops much earlier on small accounts
+GRID_TARGET = 5.0           # close everything at this total profit ($ as on a USD account)
 # Account protection, in the account's own money (works for a $50 account)
 WILD_START_BALANCE = float(os.environ.get("WILD_START_BALANCE", "0"))   # 0 = the balance when the bot starts
 WILD_RISK_PCT = 50.0        # never let the account fall below 50% of the start balance: at that point close everything
@@ -1119,6 +1128,102 @@ class WildTrader:
             self.open(side, lots, f"🛡 Хедж {hedges + 1} от {WILD_MAX_HEDGES} (демо)", f"Последната сделка е на -${last_loss:.2f}. Общо сега: ${pnl:+.2f}.")
 
 
+class GridTrader(WildTrader):
+    """Doubling stop grid like in the video, but the bot sends each level itself after checking the account,
+    instead of leaving pending orders that MT5 would fill even when they can blow the account."""
+
+    def __init__(self, send=None):
+        super().__init__(send)
+        self.center, self.up, self.down, self.frozen = None, 0, 0, False
+
+    def rebuild(self, ts):
+        """After a restart: find the grid's start and the levels already used from the open trades."""
+        buys, sells = sorted(t.open for t in ts if t.side > 0), sorted((t.open for t in ts if t.side < 0), reverse=True)
+        self.up, self.down = len(buys), len(sells)
+        self.center = buys[0] - GRID_STEP / 2 if buys else sells[0] + GRID_STEP / 2
+        self.frozen = False
+        log.info(f"🎯 Grid rebuilt: start {self.center:.2f}, {self.up} levels up, {self.down} down")
+
+    def level_check(self, acc, tick, info, side, lots, net):
+        floor, room, per1 = self.money(acc, tick, info)
+        conv = per1 / (WILD_LOT * (getattr(info, "trade_contract_size", 100) or 100))   # account money per $ (USD account)
+        contract = getattr(info, "trade_contract_size", 100) or 100
+        cur = acc.currency
+        after = abs(net + side * lots)
+        cost = (tick.ask - tick.bid) * lots * contract * conv
+        next_loss = after * contract * 2 * GRID_STEP * conv           # the price comes back 2 levels against the new total
+        if room - cost < next_loss:
+            return (f"до дъното ({floor:.2f} {cur}) остават {room:.2f}. Ново ниво от {lots:.2f} лота и връщане с "
+                    f"${2 * GRID_STEP:.0f} биха стрували {cost + next_loss:.2f} {cur}.")
+        need = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY if side > 0 else mt5.ORDER_TYPE_SELL, SYMBOL, lots,
+                                     tick.ask if side > 0 else tick.bid)
+        if need is None:
+            return "MT5 не каза колко маржин трябва, затова не рискувам"
+        level = acc.equity / (acc.margin + need) * 100 if acc.margin + need > 0 else 1e9
+        if need > acc.margin_free or level < WILD_MIN_MARGIN_LEVEL:
+            return (f"нивото от {lots:.2f} лота иска {need:.2f} {cur} маржин и маржин нивото ще падне до {level:.0f}% "
+                    f"(минимум {WILD_MIN_MARGIN_LEVEL:.0f}%).")
+        return None
+
+    def finish(self, ps, title, pnl):
+        self.close_all(ps, title, pnl)
+        self.center, self.up, self.down, self.frozen = None, 0, 0, False
+
+    def step(self, server_ts):
+        if self.blocked():
+            return
+        ps = self.mine()
+        if ps is None:
+            return
+        tick, info, acc = mt5.symbol_info_tick(SYMBOL), mt5.symbol_info(SYMBOL), mt5.account_info()
+        if tick is None or info is None or acc is None or time.time() - self.last_order < 3:
+            return
+        contract = getattr(info, "trade_contract_size", 100) or 100
+        floor, room, per1 = self.money(acc, tick, info)
+        ts = [Ticket(p.ticket, 1 if p.type == mt5.POSITION_TYPE_BUY else -1, p.volume, p.price_open, 0.0, p.time) for p in ps]
+        if ps and self.center is None:
+            self.rebuild(ts)
+        pnl = sum(t.side * ((tick.bid if t.side > 0 else tick.ask) - t.open) * t.lots * contract for t in ts)
+        if ps and pnl >= GRID_TARGET:
+            return self.finish(ps, f"✅ Мрежата е на печалба ({len(ps)} сделки)", pnl)
+        if ps and (pnl <= -WILD_MAX_LOSS or acc.equity <= floor):
+            return self.finish(ps, "🛑 Мрежата стигна стопа: затворих всичко", pnl)
+        if self.center is None:
+            if time.time() < self.next_open or tick.ask - tick.bid > MAX_SPREAD:
+                return
+            self.center, self.up, self.down, self.frozen = (tick.bid + tick.ask) / 2, 0, 0, False
+            c = self.center
+            return self.notify("🎯 Нова мрежа (демо)",
+                               f"Старт {c:.2f}. BUY 0.01 при {c + GRID_STEP / 2:.2f}, 0.02 при {c + 1.5 * GRID_STEP:.2f}...\n"
+                               f"SELL 0.01 при {c - GRID_STEP / 2:.2f}, 0.02 при {c - 1.5 * GRID_STEP:.2f}...\n"
+                               f"Затварям всичко при +${GRID_TARGET:.0f}. Дъно на сметката: {floor:.2f} {acc.currency}.")
+        net = net_lots(ts)
+        if self.frozen:
+            if ps and abs(net) < 1e-9:      # equal buys and sells: no price can make +$5, so stop the lock now
+                return self.finish(ps, "🔒 Мрежата се заключи (равни BUY и SELL): затворих", pnl)
+            return
+        for side in (1, -1):
+            used = self.up if side > 0 else self.down
+            if used >= GRID_LEVELS:
+                continue
+            level = self.center + side * GRID_STEP * (used + 0.5)
+            if (side > 0 and tick.ask >= level) or (side < 0 and tick.bid <= level):
+                lots = round(GRID_LOT * 2 ** used, 2)
+                why = self.level_check(acc, tick, info, side, lots, net)
+                if why:
+                    self.frozen = True
+                    return self.say_once(("gridstop", self.center), "🧯 Спрях да добавям нива",
+                                         f"{why}\nДържа отворените сделки до +${GRID_TARGET:.0f} или до дъното.")
+                name = "BUY" if side > 0 else "SELL"
+                if self.open(side, lots, f"🎯 {name} {lots:.2f} - ниво {used + 1} (демо)",
+                             f"Общо сега: ${pnl:+.2f}."):
+                    if side > 0:
+                        self.up += 1
+                    else:
+                        self.down += 1
+                return
+
+
 def run():
     while not mt5.initialize():
         log.error(f"MT5 init failed: {mt5.last_error()}. Retrying in 10s...")
@@ -1138,7 +1243,17 @@ def run():
         log.warning(f"Balance is {acc.balance:.2f}. START_BALANCE is {START_BALANCE:.0f}: is this the right account?")
     adv = Advisor()
     auto, wild = None, None
-    if WILD_TRADE:
+    if GRID_TRADE:
+        if is_demo(acc) and not is_prop(acc):
+            wild = GridTrader()
+            log.warning(f"🎯 GRID_TRADE is ON (demo account {acc.login}): doubling grid every ${GRID_STEP:.0f}.")
+            notify("🎯 Мрежата е включена (демо)",
+                   f"Нива през ${GRID_STEP:.0f}, лотовете се удвояват от {GRID_LOT}. Затварям при +${GRID_TARGET:.0f}. "
+                   f"Защита: капиталът не пада под {100 - WILD_RISK_PCT:.0f}% от началото.")
+        else:
+            log.error("GRID_TRADE=1, but this is not a plain demo account. Grid trading stays OFF.")
+            notify("⛔ Мрежата е изключена", "\n".join("• " + x for x in bot_trading_problems()) or "Сметката не е обикновено демо.")
+    elif WILD_TRADE:
         if is_demo(acc) and not is_prop(acc):
             wild = WildTrader()
             log.warning(f"🎲 WILD_TRADE is ON (demo account {acc.login}): random {WILD_LOT} trades and hedges, no strategy.")
@@ -1158,9 +1273,9 @@ def run():
             notify("⛔ Автоматичното търгуване е изключено", "Сметката не е демо. Ботът отваря сделки само на демо.")
     if acc:
         log.info(f"Account {getattr(acc, 'login', '?')} | {getattr(acc, 'server', '?')} | {getattr(acc, 'company', '?')} | {getattr(acc, 'currency', '?')} | {'DEMO' if is_demo(acc) else 'REAL'} | "
-                 f"WILD_TRADE={'1' if WILD_TRADE else 'off'} AUTO_TRADE={'1' if AUTO_TRADE else 'off'} | symbol {SYMBOL}")
-    if not (WILD_TRADE or AUTO_TRADE):
-        log.info("No automatic trading: in this CMD window run  set WILD_TRADE=1  before starting the bot.")
+                 f"GRID_TRADE={'1' if GRID_TRADE else 'off'} WILD_TRADE={'1' if WILD_TRADE else 'off'} AUTO_TRADE={'1' if AUTO_TRADE else 'off'} | symbol {SYMBOL}")
+    if not (GRID_TRADE or WILD_TRADE or AUTO_TRADE):
+        log.info("No automatic trading: in this CMD window run  set GRID_TRADE=1  or  set WILD_TRADE=1  before starting the bot.")
     notify("🚀 Ботът е включен",
            f"Следя {SYMBOL} на {TF}: новини, ленти и AI съвет." +
            (f"\nФаза {PHASE}: цел ${TARGET_USD:.0f}. Отвори {MAX_NET_LOT:.2f} ръчно и ще ти пиша дали да държиш, "
