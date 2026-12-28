@@ -6,7 +6,7 @@
 4) Only with  set WILD_TRADE=1  and only on a DEMO account: opens a 0.01 test trade at start, then random 0.01 trades
    with no strategy, and hedges each one until all its trades together are in profit (or WILD_MAX_LOSS is reached).
 5) Only with  set GRID_TRADE=1  and only on a DEMO account: a grid. Every $1 above the start it buys 0.01, every $1
-   below it sells 0.01. All closes at +$5 together and a new grid starts at once. The floor and margin checks of
+   below it sells 0.01. All closes at +$5 together (or at +$0.50 once both sides have trades) and a new grid starts at once. The floor and margin checks of
    wild mode stop adding levels before they can blow the account.
 Run:  python crossover_bot_5k.py      (phase 2:  set PHASE=2  first)
 """
@@ -104,7 +104,8 @@ GRID_DOUBLE = False         # True = 0.01, 0.02, 0.04... like the video (much ri
 GRID_LEVELS = 12            # at most 12 levels per side; the margin check stops earlier on small accounts
 GRID_PAUSE_SEC = 0          # a new grid starts right after the last one closes
 GRID_PENDING = 3            # how many BUY STOP and SELL STOP orders are on the chart at once, on each side
-GRID_TARGET = 5.0           # close everything at this total profit ($ as on a USD account)
+GRID_TARGET = 5.0           # only one side filled: close everything at this total profit ($ as on a USD account)
+GRID_BOTH_SIDES_PROFIT = 0.50   # buys AND sells filled: close everything as soon as the total is at least this much
 # Account protection, in the account's own money (works for a $50 account)
 WILD_START_BALANCE = float(os.environ.get("WILD_START_BALANCE", "0"))   # 0 = the balance when the bot starts
 WILD_RISK_PCT = 50.0        # never let the account fall below 50% of the start balance: at that point close everything
@@ -1221,8 +1222,11 @@ class GridTrader(WildTrader):
                 name = "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"
                 log.info(f"🎯 {name} {p.volume:.2f} filled @ {p.price_open:.2f}")
         pnl = sum(t.side * ((tick.bid if t.side > 0 else tick.ask) - t.open) * t.lots * contract for t in ts)
+        nb, ns = sum(t.side > 0 for t in ts), sum(t.side < 0 for t in ts)
         if ps and pnl >= GRID_TARGET:
-            return self.finish(ps, orders, f"✅ Мрежата е на печалба ({len(ps)} сделки)", pnl)
+            return self.finish(ps, orders, f"✅ Мрежата е на печалба ({nb} BUY, {ns} SELL)", pnl)
+        if nb and ns and pnl >= GRID_BOTH_SIDES_PROFIT:     # one side now earns more than the other loses
+            return self.finish(ps, orders, f"✅ Едната страна покри другата ({nb} BUY, {ns} SELL)", pnl)
         if ps and (pnl <= -WILD_MAX_LOSS or acc.equity <= floor):
             return self.finish(ps, orders, "🛑 Мрежата стигна стопа: затворих всичко", pnl)
         if self.center is None:
@@ -1238,7 +1242,7 @@ class GridTrader(WildTrader):
             self.notify("🎯 Нова мрежа (демо)",
                         f"Старт {c:.2f}. BUY STOP {GRID_LOT} на {self.level(1, 0):.2f}, {self.level(1, 1):.2f}, {self.level(1, 2):.2f}...\n"
                         f"SELL STOP {GRID_LOT} на {self.level(-1, 0):.2f}, {self.level(-1, 1):.2f}, {self.level(-1, 2):.2f}...\n"
-                        f"Затварям всичко при +${GRID_TARGET:.0f}. Дъно на сметката: {floor:.2f} {acc.currency}.")
+                        f"Затварям всичко при +${GRID_TARGET:.0f}, или при +${GRID_BOTH_SIDES_PROFIT:.2f}, ако има и BUY, и SELL. Дъно на сметката: {floor:.2f} {acc.currency}.")
         net = net_lots(ts)
         if self.frozen:
             if orders:
